@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <PackageId>Rbt.Http</PackageId>
+    <Version>0.1.0</Version>
+    <Description>Zero-copy HTTP/1.1 client, proxy tunneling, streaming decompression/encoding pipelines, and RFC 6455 WebSocket client built directly on Rbt.Tls.</Description>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <RbtTlsVersion Condition="'$(RbtTlsVersion)' == ''">0.2.0</RbtTlsVersion>
+    <NoWarn>$(NoWarn);3391</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Rbt.Http.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="../README.md" Pack="true" PackagePath="/" />
+    <Compile Include="BufferPipe.fs" />
+    <Compile Include="Encoding.fs" />
+    <Compile Include="Headers.fs" />
+    <Compile Include="Transport.fs" />
+    <Compile Include="Decompress.fs" />
+    <Compile Include="Http1.fs" />
+    <Compile Include="WebSocket.fs" />
+    <Compile Include="Client.fs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="$(RbtTlsProject)" Condition="'$(RbtTlsProject)' != ''" />
+    <ProjectReference Include="../../rbt-tls/src/Rbt.Tls.fsproj" Condition="'$(RbtTlsProject)' == '' And Exists('../../rbt-tls/src/Rbt.Tls.fsproj')" />
+    <PackageReference Include="Rbt.Tls" Version="$(RbtTlsVersion)" Condition="'$(RbtTlsProject)' == '' And !Exists('../../rbt-tls/src/Rbt.Tls.fsproj')" />
+  </ItemGroup>
+</Project>
