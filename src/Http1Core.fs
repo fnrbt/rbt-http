@@ -1,7 +1,9 @@
 namespace Rbt.Http
 
 open System
+#if !RBT
 open System.Buffers
+#endif
 
 [<Struct>]
 type HttpMethod =
@@ -26,6 +28,29 @@ type HttpMethod =
         | Custom s -> s
 
     static member Parse(text: string) =
+#if RBT
+        if isNull text || text.Length = 0 then Get
+        else
+            let mutable s = 0
+            let mutable e = text.Length
+            while s < e && (text.[s] = ' ' || text.[s] = '\t' || text.[s] = '\r' || text.[s] = '\n') do s <- s + 1
+            while e > s && (text.[e - 1] = ' ' || text.[e - 1] = '\t' || text.[e - 1] = '\r' || text.[e - 1] = '\n') do e <- e - 1
+            if s = e then Get
+            else
+                let chars = Array.zeroCreate<char> (e - s)
+                for i = 0 to e - s - 1 do
+                    let c = text.[s + i]
+                    chars.[i] <- if c >= 'a' && c <= 'z' then char (int c - 32) else c
+                match String(chars) with
+                | "GET" -> Get
+                | "HEAD" -> Head
+                | "POST" -> Post
+                | "PUT" -> Put
+                | "DELETE" -> Delete
+                | "PATCH" -> Patch
+                | "OPTIONS" -> Options
+                | other -> Custom other
+#else
         if String.IsNullOrWhiteSpace text then Get
         else
             match text.Trim().ToUpperInvariant() with
@@ -37,6 +62,7 @@ type HttpMethod =
             | "PATCH" -> Patch
             | "OPTIONS" -> Options
             | other -> Custom other
+#endif
 
 type RequestBody =
     | Empty
@@ -151,6 +177,26 @@ module Http1Core =
         nl
 
     /// Encode a single non-empty HTTP/1.1 chunk into `dest`.
+#if RBT
+    let writeChunkFrame (payload: ReadOnlySpan<byte>) (dest: SlabBuffer) =
+        if not payload.IsEmpty then
+            let hexDigits = "0123456789abcdef"
+            let tmp = Array.zeroCreate<byte> 16
+            let mutable p = tmp.Length
+            let mutable n = payload.Length
+            while n > 0 do
+                p <- p - 1
+                tmp.[p] <- byte hexDigits.[n &&& 0xF]
+                n <- n >>> 4
+            dest.WriteBytes(tmp, p, tmp.Length - p)
+            TextEncoding.writeLiteral "\r\n"B dest
+            dest.WriteBytes(payload)
+            TextEncoding.writeLiteral "\r\n"B dest
+
+    /// Encode the terminating zero-length HTTP/1.1 chunk (without trailers) into `dest`.
+    let writeFinalChunk (dest: SlabBuffer) =
+        TextEncoding.writeLiteral "0\r\n\r\n"B dest
+#else
     let writeChunkFrame (payload: ReadOnlySpan<byte>) (dest: IBufferWriter<byte>) =
         if not payload.IsEmpty then
             let hex = payload.Length.ToString("x")
@@ -168,7 +214,7 @@ module Http1Core =
 
     let formatHostAuthority (uri: Uri) =
         let host = if uri.HostNameType = UriHostNameType.IPv6 then uri.Host else uri.IdnHost
-        if uri.IsDefaultPort then host else $"{host}:{uri.Port}"
+        if uri.IsDefaultPort then host else host + ":" + string uri.Port
 
     let formatRequestTarget (uri: Uri) (proxyIsHttp: bool) =
         if proxyIsHttp && uri.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase) then
@@ -204,6 +250,46 @@ module Http1Core =
                             Some (UriBuilder(nextUri, Fragment = current.Fragment).Uri)
                         else
                             Some nextUri
+#endif
+
+#if RBT
+    let isRedirectStatus (status: int) =
+        status = 300 || status = 301 || status = 302 || status = 303 || status = 307 || status = 308
+
+    let private eqAsciiIgnoreCase (a: string) (b: string) =
+        if a.Length <> b.Length then false
+        else
+            let mutable i = 0
+            let mutable eq = true
+            while eq && i < a.Length do
+                let mutable ca = int a.[i]
+                let mutable cb = int b.[i]
+                if ca >= 0x41 && ca <= 0x5A then ca <- ca + 32
+                if cb >= 0x41 && cb <= 0x5A then cb <- cb + 32
+                if ca <> cb then eq <- false
+                i <- i + 1
+            eq
+
+    let private int64ToAscii (value: int64) : string =
+        if value = 0L then "0"
+        elif value = Int64.MinValue then "-9223372036854775808"
+        else
+            let neg = value < 0L
+            let mutable n = if neg then -value else value
+            let buf = Array.zeroCreate<char> 24
+            let mutable p = buf.Length
+            while n > 0L do
+                p <- p - 1
+                buf.[p] <- char (int '0' + int (n % 10L))
+                n <- n / 10L
+            if neg then
+                p <- p - 1
+                buf.[p] <- '-'
+            let len = buf.Length - p
+            let out = Array.zeroCreate<char> len
+            for i = 0 to len - 1 do out.[i] <- buf.[p + i]
+            String(out)
+#endif
 
     let shouldRewriteRedirectToGet (status: int) (currentMethod: HttpMethod) =
         (status = 303 && currentMethod <> Head) || (status <= 302 && currentMethod = Post)
@@ -212,10 +298,17 @@ module Http1Core =
         let mutable i = headers.Count - 1
         while i >= 0 do
             let name = fst headers.[i]
+#if RBT
+            if eqAsciiIgnoreCase name "Authorization"
+               || eqAsciiIgnoreCase name "Proxy-Authorization"
+               || eqAsciiIgnoreCase name "Cookie"
+               || eqAsciiIgnoreCase name "Host" then
+#else
             if name.Equals("Authorization", StringComparison.OrdinalIgnoreCase)
                || name.Equals("Proxy-Authorization", StringComparison.OrdinalIgnoreCase)
                || name.Equals("Cookie", StringComparison.OrdinalIgnoreCase)
                || name.Equals("Host", StringComparison.OrdinalIgnoreCase) then
+#endif
                 headers.RemoveAt(i)
             i <- i - 1
 
@@ -223,16 +316,26 @@ module Http1Core =
         let mutable i = headers.Count - 1
         while i >= 0 do
             let name = fst headers.[i]
+#if RBT
+            if eqAsciiIgnoreCase name "Content-Type"
+               || eqAsciiIgnoreCase name "Content-Length"
+               || eqAsciiIgnoreCase name "Transfer-Encoding" then
+#else
             if name.Equals("Content-Type", StringComparison.OrdinalIgnoreCase)
                || name.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)
                || name.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase) then
+#endif
                 headers.RemoveAt(i)
             i <- i - 1
 
     let hasHeader (headers: ResizeArray<string * string>) (name: string) =
         let mutable found = false
         for i in 0 .. headers.Count - 1 do
+#if RBT
+            if not found && eqAsciiIgnoreCase (fst headers.[i]) name then
+#else
             if not found && (fst headers.[i]).Equals(name, StringComparison.OrdinalIgnoreCase) then
+#endif
                 found <- true
         found
 
@@ -263,7 +366,11 @@ module Http1Core =
                 bodySegs <- segs |> List.filter (fun s -> not s.IsEmpty)
             | Utf8Text(text, ctOpt) ->
                 defaultCt <- match ctOpt with ValueSome s -> ValueSome s | ValueNone -> ValueSome "text/plain; charset=utf-8"
+#if RBT
+                if not (isNull text) && text.Length > 0 then
+#else
                 if not (String.IsNullOrEmpty text) then
+#endif
                     bodyLen <- int64 (TextEncoding.utf8ByteCount text)
                     inlineUtf8Body <- Some text
 
@@ -277,7 +384,12 @@ module Http1Core =
 
             if err.IsNone && (bodyLen > 0L || (match body with Empty -> false | _ -> true)) then
                 if not (hasHeader headers "Content-Length") && not (hasHeader headers "Transfer-Encoding") then
-                    match HeaderWriter.writeHeaderLiteral (HeaderNames.ContentLength()) (string bodyLen) dest with
+#if RBT
+                    let lenStr = int64ToAscii bodyLen
+#else
+                    let lenStr = string bodyLen
+#endif
+                    match HeaderWriter.writeHeaderLiteral (HeaderNames.ContentLength()) lenStr dest with
                     | Error msg -> err <- Some msg
                     | Ok () -> ()
                 match defaultCt with
@@ -292,7 +404,11 @@ module Http1Core =
             | None ->
                 HeaderWriter.writeEndOfHeaders dest
                 match inlineUtf8Body with
+#if RBT
+                | Some text -> TextEncoding.writeUtf8 text dest |> ignore
+#else
                 | Some text -> TextEncoding.writeUtf8 (text.AsSpan()) dest |> ignore
+#endif
                 | None -> ()
                 Ok bodySegs
 

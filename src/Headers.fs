@@ -1,7 +1,9 @@
 namespace Rbt.Http
 
 open System
+#if !RBT
 open System.Buffers
+#endif
 open System.Runtime.CompilerServices
 
 /// Pre-allocated ASCII byte literals for zero-allocation header lookups and writes.
@@ -91,7 +93,18 @@ type HeaderBlock internal (slab: byte[], slabOwned: bool, headers: HeaderView[],
         | ValueSome v ->
             let semi = v.IndexOf(byte ';')
             let mt = (if semi >= 0 then v.Slice(0, semi) else v).TrimOws()
-            if mt.IsEmpty then None else Some (mt.ToAsciiString().ToLowerInvariant())
+            if mt.IsEmpty then None
+#if RBT
+            else
+                let s = mt.ToAsciiString()
+                let chars = Array.zeroCreate<char> s.Length
+                for i = 0 to s.Length - 1 do
+                    let c = s.[i]
+                    chars.[i] <- if c >= 'A' && c <= 'Z' then char (int c + 32) else c
+                Some (String(chars))
+#else
+            else Some (mt.ToAsciiString().ToLowerInvariant())
+#endif
 
     member this.TryGetString(name: ReadOnlySpan<byte>) : string option =
         match this.TryGetFirst(name) with
@@ -103,11 +116,12 @@ type HeaderBlock internal (slab: byte[], slabOwned: bool, headers: HeaderView[],
         for i in 0 .. count - 1 do
             if entries.[i].Name.EqualsAsciiIgnoreCase(name) then
                 acc.Add(entries.[i].Value.ToAsciiString())
-        acc |> Seq.toList
+        [ for i in 0 .. acc.Count - 1 -> acc.[i] ]
 
     member _.ToPairs() : (string * string) list =
         [ for i in 0 .. count - 1 -> entries.[i].Name.ToAsciiString(), entries.[i].Value.ToAsciiString() ]
 
+#if !RBT
     interface IDisposable with
         member _.Dispose() =
             if not disposed then
@@ -120,6 +134,7 @@ type HeaderBlock internal (slab: byte[], slabOwned: bool, headers: HeaderView[],
                     ArrayPool<byte>.Shared.Return(s)
                 if e.Length > 0 then
                     ArrayPool<HeaderView>.Shared.Return(e)
+#endif
 
 /// Result of attempting to parse an HTTP/1.x response status line + header block.
 type ParseHeadResult =
@@ -207,11 +222,20 @@ module HttpParser =
                     let reasonLen = max 0 (lineEnd - reasonStart)
 
                     // Copy only the header prefix into a pooled slab so body bytes stay in `buf`.
+#if RBT
+                    let slab = Array.zeroCreate<byte> headEnd
+                    for k = 0 to headEnd - 1 do
+                        slab.[k] <- sp.[k]
+                    let slabMem = ReadOnlyMemory<byte>(slab, 0, headEnd)
+                    let reason = ByteView(slabMem.Slice(reasonStart, reasonLen))
+                    let entries = Array.zeroCreate<HeaderView> (max 16 (min maxHeaders 64))
+#else
                     let slab = ArrayPool<byte>.Shared.Rent(headEnd)
                     sp.Slice(0, headEnd).CopyTo(Span<byte>(slab, 0, headEnd))
                     let slabMem = ReadOnlyMemory<byte>(slab, 0, headEnd)
                     let reason = ByteView(slabMem.Slice(reasonStart, reasonLen))
                     let entries = ArrayPool<HeaderView>.Shared.Rent(max 16 (min maxHeaders 64))
+#endif
                     let mutable arr = entries
                     let mutable count = 0
                     let mutable pos = lineEnd + 2
@@ -244,10 +268,16 @@ module HttpParser =
                                     err <- Some "Too many HTTP response headers"
                                 else
                                     if count = arr.Length then
+#if RBT
+                                        let grown = Array.zeroCreate<HeaderView> (arr.Length * 2)
+                                        for k = 0 to count - 1 do grown.[k] <- arr.[k]
+                                        arr <- grown
+#else
                                         let grown = ArrayPool<HeaderView>.Shared.Rent(arr.Length * 2)
                                         Array.Copy(arr, 0, grown, 0, count)
                                         ArrayPool<HeaderView>.Shared.Return(arr)
                                         arr <- grown
+#endif
                                     let nameView = ByteView(slabMem.Slice(pos, colon - pos))
                                     let rawVal = ByteView(slabMem.Slice(colon + 1, nl - (colon + 1)))
                                     let valView = rawVal.TrimOws()
@@ -262,15 +292,58 @@ module HttpParser =
 
                     match err with
                     | Some msg ->
+#if !RBT
                         ArrayPool<byte>.Shared.Return(slab)
                         ArrayPool<HeaderView>.Shared.Return(arr)
+#endif
                         Malformed msg
                     | None ->
                         buf.Consume(headEnd)
                         Complete(status, reason, versionMinor, new HeaderBlock(slab, true, arr, count), headEnd)
 
-/// Zero-allocation HTTP/1.1 request header writer directly into an IBufferWriter<byte>.
+/// Zero-allocation HTTP/1.1 request header writer directly into an IBufferWriter<byte> (or SlabBuffer under RBT).
 module HeaderWriter =
+#if RBT
+    let writeRequestLine (methodName: string) (target: string) (dest: SlabBuffer) : Result<unit, string> =
+        if isNull methodName || methodName.Length = 0 || not (TextEncoding.writeAscii methodName false dest) then
+            Error "Invalid HTTP method"
+        else
+            TextEncoding.writeLiteral " "B dest
+            if isNull target || target.Length = 0 || not (TextEncoding.writeAscii target false dest) then
+                Error "Invalid HTTP request target"
+            else
+                TextEncoding.writeLiteral " HTTP/1.1\r\n"B dest
+                Ok ()
+
+    let writeHeader (name: string) (value: string) (dest: SlabBuffer) : Result<unit, string> =
+        if isNull name || name.Length = 0 || not (TextEncoding.writeAscii name false dest) then
+            Error ("Invalid header name: " + name)
+        else
+            TextEncoding.writeLiteral ": "B dest
+            if not (TextEncoding.writeAscii value true dest) then
+                Error ("Invalid header value for " + name)
+            else
+                TextEncoding.writeLiteral "\r\n"B dest
+                Ok ()
+
+    let writeHeaderLiteral (name: ReadOnlySpan<byte>) (value: string) (dest: SlabBuffer) : Result<unit, string> =
+        TextEncoding.writeLiteral name dest
+        TextEncoding.writeLiteral ": "B dest
+        if not (TextEncoding.writeAscii value true dest) then
+            Error "Invalid header value"
+        else
+            TextEncoding.writeLiteral "\r\n"B dest
+            Ok ()
+
+    let writeHeaderPairLiteral (name: ReadOnlySpan<byte>) (value: ReadOnlySpan<byte>) (dest: SlabBuffer) =
+        TextEncoding.writeLiteral name dest
+        TextEncoding.writeLiteral ": "B dest
+        TextEncoding.writeLiteral value dest
+        TextEncoding.writeLiteral "\r\n"B dest
+
+    let writeEndOfHeaders (dest: SlabBuffer) =
+        TextEncoding.writeLiteral "\r\n"B dest
+#else
     let writeRequestLine (methodName: string) (target: string) (dest: IBufferWriter<byte>) : Result<unit, string> =
         if String.IsNullOrEmpty methodName || not (TextEncoding.writeAscii methodName false dest) then
             Error "Invalid HTTP method"
@@ -284,11 +357,11 @@ module HeaderWriter =
 
     let writeHeader (name: string) (value: string) (dest: IBufferWriter<byte>) : Result<unit, string> =
         if String.IsNullOrEmpty name || not (TextEncoding.writeAscii name false dest) then
-            Error $"Invalid header name: {name}"
+            Error ("Invalid header name: " + name)
         else
             TextEncoding.writeLiteral ": "B dest
             if not (TextEncoding.writeAscii value true dest) then
-                Error $"Invalid header value for {name}"
+                Error ("Invalid header value for " + name)
             else
                 TextEncoding.writeLiteral "\r\n"B dest
                 Ok ()
@@ -310,3 +383,4 @@ module HeaderWriter =
 
     let writeEndOfHeaders (dest: IBufferWriter<byte>) =
         TextEncoding.writeLiteral "\r\n"B dest
+#endif

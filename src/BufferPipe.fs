@@ -1,9 +1,83 @@
 namespace Rbt.Http
 
 open System
+#if !RBT
 open System.Buffers
-open System.Runtime.CompilerServices
 open System.Text
+#endif
+open System.Runtime.CompilerServices
+
+module internal RbtBytes =
+    let copy (src: byte[]) (srcOff: int) (dst: byte[]) (dstOff: int) (len: int) =
+        for i = 0 to len - 1 do
+            dst.[dstOff + i] <- src.[srcOff + i]
+
+    let decodeAscii (src: byte[]) (off: int) (len: int) : string =
+        if len <= 0 then ""
+        else
+            let chars = Array.zeroCreate<char> len
+            for i = 0 to len - 1 do
+                chars.[i] <- char (int src.[off + i] &&& 0x7F)
+            String(chars)
+
+    /// Pure-F# UTF-8 decoder with U+FFFD replacement on malformed sequences.
+    let decodeUtf8 (src: byte[]) (off: int) (len: int) : string =
+        if len <= 0 then ""
+        else
+            let chars = ResizeArray<char>(len)
+            let stop = off + len
+            let mutable i = off
+            while i < stop do
+                let b0 = int src.[i]
+                if b0 < 0x80 then
+                    chars.Add(char b0)
+                    i <- i + 1
+                elif b0 >= 0xC2 && b0 <= 0xDF && i + 1 < stop then
+                    let b1 = int src.[i + 1]
+                    if (b1 &&& 0xC0) = 0x80 then
+                        chars.Add(char (((b0 &&& 0x1F) <<< 6) ||| (b1 &&& 0x3F)))
+                        i <- i + 2
+                    else
+                        chars.Add('\uFFFD')
+                        i <- i + 1
+                elif b0 >= 0xE0 && b0 <= 0xEF && i + 2 < stop then
+                    let b1 = int src.[i + 1]
+                    let b2 = int src.[i + 2]
+                    if (b1 &&& 0xC0) = 0x80 && (b2 &&& 0xC0) = 0x80 then
+                        let cp = ((b0 &&& 0x0F) <<< 12) ||| ((b1 &&& 0x3F) <<< 6) ||| (b2 &&& 0x3F)
+                        if cp >= 0x800 && not (cp >= 0xD800 && cp <= 0xDFFF) then
+                            chars.Add(char cp)
+                            i <- i + 3
+                        else
+                            chars.Add('\uFFFD')
+                            i <- i + 1
+                    else
+                        chars.Add('\uFFFD')
+                        i <- i + 1
+                elif b0 >= 0xF0 && b0 <= 0xF4 && i + 3 < stop then
+                    let b1 = int src.[i + 1]
+                    let b2 = int src.[i + 2]
+                    let b3 = int src.[i + 3]
+                    if (b1 &&& 0xC0) = 0x80 && (b2 &&& 0xC0) = 0x80 && (b3 &&& 0xC0) = 0x80 then
+                        let cp = ((b0 &&& 0x07) <<< 18) ||| ((b1 &&& 0x3F) <<< 12) ||| ((b2 &&& 0x3F) <<< 6) ||| (b3 &&& 0x3F)
+                        if cp >= 0x10000 && cp <= 0x10FFFF then
+                            let u = cp - 0x10000
+                            chars.Add(char (0xD800 + (u >>> 10)))
+                            chars.Add(char (0xDC00 + (u &&& 0x3FF)))
+                            i <- i + 4
+                        else
+                            chars.Add('\uFFFD')
+                            i <- i + 1
+                    else
+                        chars.Add('\uFFFD')
+                        i <- i + 1
+                else
+                    chars.Add('\uFFFD')
+                    i <- i + 1
+            let arr = Array.zeroCreate<char> chars.Count
+            for j = 0 to chars.Count - 1 do
+                arr.[j] <- chars.[j]
+            String(arr)
 
 /// Non-owning slice over a pooled or caller-owned byte buffer.
 [<Struct; IsReadOnly>]
@@ -20,7 +94,17 @@ type ByteView(memory: ReadOnlyMemory<byte>) =
         ByteView(this.Memory.Slice(start))
 
     member _.IndexOf(value: byte) =
+#if RBT
+        let sp = memory.Span
+        let mutable i = 0
+        let mutable found = -1
+        while found < 0 && i < sp.Length do
+            if sp.[i] = value then found <- i
+            i <- i + 1
+        found
+#else
         memory.Span.IndexOf(value)
+#endif
 
     member _.TrimOws() =
         let sp = memory.Span
@@ -83,11 +167,29 @@ type ByteView(memory: ReadOnlyMemory<byte>) =
 
     member _.ToAsciiString() =
         if memory.IsEmpty then ""
+#if RBT
+        else
+            let sp = memory.Span
+            let chars = Array.zeroCreate<char> sp.Length
+            for i = 0 to sp.Length - 1 do
+                chars.[i] <- char (int sp.[i] &&& 0x7F)
+            String(chars)
+#else
         else Encoding.ASCII.GetString(memory.Span)
+#endif
 
     member _.ToUtf8String() =
         if memory.IsEmpty then ""
+#if RBT
+        else
+            let sp = memory.Span
+            let arr = Array.zeroCreate<byte> sp.Length
+            for i = 0 to sp.Length - 1 do
+                arr.[i] <- sp.[i]
+            RbtBytes.decodeUtf8 arr 0 arr.Length
+#else
         else Encoding.UTF8.GetString(memory.Span)
+#endif
 
     member _.ToArray() =
         if memory.IsEmpty then Array.empty<byte>
@@ -101,7 +203,11 @@ type ByteView(memory: ReadOnlyMemory<byte>) =
 /// compaction/doubling backed by ArrayPool<byte>.Shared.
 [<AllowNullLiteral>]
 type SlabBuffer(initialCapacity: int) =
+#if RBT
+    let mutable buf = Array.zeroCreate<byte> (max 256 initialCapacity)
+#else
     let mutable buf = ArrayPool<byte>.Shared.Rent(max 256 initialCapacity)
+#endif
     let mutable readPos = 0
     let mutable writePos = 0
     let mutable disposed = false
@@ -111,7 +217,11 @@ type SlabBuffer(initialCapacity: int) =
         if free < minBytes then
             let live = writePos - readPos
             if readPos > 0 && buf.Length - live >= minBytes then
+#if RBT
+                if live > 0 then RbtBytes.copy buf readPos buf 0 live
+#else
                 Buffer.BlockCopy(buf, readPos, buf, 0, live)
+#endif
                 readPos <- 0
                 writePos <- live
             else
@@ -119,6 +229,13 @@ type SlabBuffer(initialCapacity: int) =
                 let needed = live + minBytes
                 while nextSize < needed do
                     nextSize <- nextSize * 2
+#if RBT
+                let next = Array.zeroCreate<byte> nextSize
+                if live > 0 then RbtBytes.copy buf readPos next 0 live
+                buf <- next
+                readPos <- 0
+                writePos <- live
+#else
                 let next = ArrayPool<byte>.Shared.Rent(nextSize)
                 if live > 0 then
                     Buffer.BlockCopy(buf, readPos, next, 0, live)
@@ -127,12 +244,14 @@ type SlabBuffer(initialCapacity: int) =
                 readPos <- 0
                 writePos <- live
                 ArrayPool<byte>.Shared.Return(old)
+#endif
 
     member _.ReadableLength = writePos - readPos
     member _.ReadableSpan = ReadOnlySpan<byte>(buf, readPos, writePos - readPos)
     member _.ReadableMemory = ReadOnlyMemory<byte>(buf, readPos, writePos - readPos)
     member _.RawBuffer = buf
     member _.ReadOffset = readPos
+    member _.WriteOffset = writePos
 
     member _.Consume(count: int) =
         if count < 0 || readPos + count > writePos then
@@ -153,6 +272,15 @@ type SlabBuffer(initialCapacity: int) =
     member _.EnsureFree(minBytes: int) =
         ensureFree minBytes
 
+    member _.GetWritableArray(minBytes: int) : byte[] =
+        ensureFree (max 1 minBytes)
+        buf
+
+    member _.Advance(count: int) =
+        if count < 0 || writePos + count > buf.Length then
+            raise (ArgumentOutOfRangeException("count"))
+        writePos <- writePos + count
+
     member _.GetWritableMemory(minBytes: int) =
         ensureFree (max 1 minBytes)
         Memory<byte>(buf, writePos, buf.Length - writePos)
@@ -166,12 +294,24 @@ type SlabBuffer(initialCapacity: int) =
         buf.[writePos] <- b
         writePos <- writePos + 1
 
+    member _.WriteBytes(src: byte[], offset: int, length: int) =
+        if length > 0 then
+            ensureFree length
+            RbtBytes.copy src offset buf writePos length
+            writePos <- writePos + length
+
     member _.WriteBytes(data: ReadOnlySpan<byte>) =
         if not data.IsEmpty then
             ensureFree data.Length
+#if RBT
+            for i = 0 to data.Length - 1 do
+                buf.[writePos + i] <- data.[i]
+#else
             data.CopyTo(Span<byte>(buf, writePos, data.Length))
+#endif
             writePos <- writePos + data.Length
 
+#if !RBT
     interface IBufferWriter<byte> with
         member _.GetMemory(sizeHint) =
             ensureFree (max 256 sizeHint)
@@ -179,10 +319,8 @@ type SlabBuffer(initialCapacity: int) =
         member _.GetSpan(sizeHint) =
             ensureFree (max 256 sizeHint)
             Span<byte>(buf, writePos, buf.Length - writePos)
-        member _.Advance(count) =
-            if count < 0 || writePos + count > buf.Length then
-                raise (ArgumentOutOfRangeException("count"))
-            writePos <- writePos + count
+        member this.Advance(count) =
+            this.Advance(count)
 
     interface IDisposable with
         member _.Dispose() =
@@ -194,3 +332,4 @@ type SlabBuffer(initialCapacity: int) =
                 writePos <- 0
                 if old.Length > 0 then
                     ArrayPool<byte>.Shared.Return(old)
+#endif

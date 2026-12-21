@@ -817,6 +817,387 @@ let private testSansIoCores () =
             && WebSocketCore.validateUpgradeResponse st reason h expectedAccept requested = Ok (Some "chat"))
     | _ -> check "WebSocketCore upgrade validation setup" false
 
+let private testSyncClient () =
+    printfn "== SyncClient (HTTP/1.1, redirects, chunked, streaming decompression, WebSocket) =="
+    let fromUtf8 (b: byte[]) = Encoding.UTF8.GetString(b)
+    let fromAscii (b: byte[]) = Encoding.ASCII.GetString(b)
+    let containsCi (haystack: string) (needle: string) =
+        haystack.IndexOf(needle, StringComparison.OrdinalIgnoreCase) >= 0
+    let concatBytes (parts: byte[] list) : byte[] =
+        use ms = new MemoryStream()
+        for p in parts do ms.Write(p, 0, p.Length)
+        ms.ToArray()
+    let gzipCompress (data: byte[]) : byte[] =
+        use ms = new MemoryStream()
+        do
+            use gz = new GZipStream(ms, CompressionLevel.Optimal, true)
+            gz.Write(data, 0, data.Length)
+        ms.ToArray()
+    let zlibCompress (data: byte[]) : byte[] =
+        use ms = new MemoryStream()
+        do
+            use zl = new ZLibStream(ms, CompressionLevel.Optimal, true)
+            zl.Write(data, 0, data.Length)
+        ms.ToArray()
+    let rawDeflateCompress (data: byte[]) : byte[] =
+        use ms = new MemoryStream()
+        do
+            use df = new DeflateStream(ms, CompressionLevel.Optimal, true)
+            df.Write(data, 0, data.Length)
+        ms.ToArray()
+    let brotliCompress (data: byte[]) : byte[] =
+        use ms = new MemoryStream()
+        do
+            use br = new BrotliStream(ms, CompressionLevel.Optimal, true)
+            br.Write(data, 0, data.Length)
+        ms.ToArray()
+    let makeReq url : SyncClient.SyncRequest =
+        { Method = "GET"
+          Url = url
+          Headers = []
+          Body = None
+          MaxResponseBytes = 1024 * 1024
+          MaxRedirects = 5
+          TimeoutMs = 5000 }
+    let makeMockTransport (responseBytes: byte[]) (maxChunk: int) =
+        let sent = new MemoryStream()
+        let mutable off = 0
+        let mutable closed = false
+        let t : SyncClient.SyncTransport =
+            { Send = fun buf sOff sLen ->
+                  sent.Write(buf, sOff, sLen)
+                  Ok sLen
+              Recv = fun buf dOff dLen ->
+                  if off >= responseBytes.Length then Ok 0
+                  else
+                      let n = min (min dLen maxChunk) (responseBytes.Length - off)
+                      Array.Copy(responseBytes, off, buf, dOff, n)
+                      off <- off + n
+                      Ok n
+              Close = fun () -> closed <- true }
+        t, (fun () -> sent.ToArray()), (fun () -> closed)
+    let makeOneShotConnector (responseBytes: byte[]) (maxChunk: int) =
+        let mutable sentData = Array.empty<byte>
+        let mutable seenTarget = ("", 0, false)
+        let mutable wasClosed = false
+        let conn : SyncClient.SyncConnector = fun host port useTls _ ->
+            seenTarget <- (host, port, useTls)
+            let t, getSent, isClosed = makeMockTransport responseBytes maxChunk
+            Ok { t with Close = fun () ->
+                     sentData <- getSent ()
+                     t.Close ()
+                     wasClosed <- isClosed () }
+        conn, (fun () -> sentData), (fun () -> seenTarget), (fun () -> wasClosed)
+    let makeScriptedConnector (handler: int -> string -> int -> bool -> string -> byte[]) =
+        let requests = ResizeArray<string * int * bool * string>()
+        let conn : SyncClient.SyncConnector = fun host port useTls _ ->
+            let idx = requests.Count
+            let sent = new MemoryStream()
+            let mutable respOpt : byte[] option = None
+            let mutable rOff = 0
+            let ensureResp () =
+                match respOpt with
+                | Some r -> r
+                | None ->
+                    let reqStr = Encoding.UTF8.GetString(sent.ToArray())
+                    requests.Add(host, port, useTls, reqStr)
+                    let r = handler idx host port useTls reqStr
+                    respOpt <- Some r
+                    r
+            Ok { Send = fun buf off len ->
+                     sent.Write(buf, off, len)
+                     Ok len
+                 Recv = fun buf off len ->
+                     let resp = ensureResp ()
+                     if rOff >= resp.Length then Ok 0
+                     else
+                         let n = min len (resp.Length - rOff)
+                         Array.Copy(resp, rOff, buf, off, n)
+                         rOff <- rOff + n
+                         Ok n
+                 Close = fun () -> () }
+        conn, requests
+    let encodeServerWsFrame (opcode: byte) (fin: bool) (payload: byte[]) : byte[] =
+        use ms = new MemoryStream()
+        ms.WriteByte((if fin then 0x80uy else 0x00uy) ||| (opcode &&& 0x0Fuy))
+        let len = payload.Length
+        if len < 126 then
+            ms.WriteByte(byte len)
+        elif len <= 65535 then
+            ms.WriteByte(126uy)
+            ms.WriteByte(byte (len >>> 8))
+            ms.WriteByte(byte len)
+        else
+            ms.WriteByte(127uy)
+            let u = uint64 len
+            for k = 0 to 7 do ms.WriteByte(byte (u >>> (8 * (7 - k))))
+        if len > 0 then ms.Write(payload, 0, len)
+        ms.ToArray()
+    let decodeClientWsFrame (wire: byte[]) : byte * bool * byte[] =
+        let fin = (wire.[0] &&& 0x80uy) <> 0uy
+        let op = wire.[0] &&& 0x0Fuy
+        let masked = (wire.[1] &&& 0x80uy) <> 0uy
+        if not masked then failwith "Client WebSocket frame MUST be masked"
+        let len7 = int (wire.[1] &&& 0x7Fuy)
+        let plen, maskOff =
+            if len7 < 126 then len7, 2
+            elif len7 = 126 then ((int wire.[2] <<< 8) ||| int wire.[3]), 4
+            else
+                let mutable u = 0UL
+                for k = 0 to 7 do u <- (u <<< 8) ||| uint64 wire.[2 + k]
+                int u, 10
+        let payOff = maskOff + 4
+        let out = Array.zeroCreate<byte> plen
+        for i = 0 to plen - 1 do
+            out.[i] <- wire.[payOff + i] ^^^ wire.[maskOff + (i &&& 3)]
+        op, fin, out
+    let computeRfc6455Accept (key: string) : string =
+        let raw = ascii (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+        Convert.ToBase64String(SHA1.HashData(raw))
+
+    // 1. Plain HTTP/1.1 GET + Content-Length
+    let rawResp = ascii "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 13\r\n\r\nHello, RBTOS!"
+    let conn1, getSent1, getTarget1, isClosed1 = makeOneShotConnector rawResp 5
+    match SyncClient.fetchWith conn1 (makeReq "http://example.com/hello?a=1#frag") with
+    | Error e -> check ("SyncClient plain GET: " + e) false
+    | Ok r ->
+        check "SyncClient plain GET status" (r.Status = 200)
+        check "SyncClient plain GET reason" (r.Reason = "OK")
+        check "SyncClient plain GET body" (fromUtf8 r.Body = "Hello, RBTOS!")
+        check "SyncClient plain GET final url strips fragment" (r.FinalUrl = "http://example.com/hello?a=1")
+        check "SyncClient plain GET target" (getTarget1 () = ("example.com", 80, false))
+        check "SyncClient plain GET closes transport" (isClosed1 ())
+        let sent = fromAscii (getSent1 ())
+        check "SyncClient request line has path+query without fragment" (sent.StartsWith("GET /hello?a=1 HTTP/1.1\r\n"))
+        check "SyncClient request has Host" (containsCi sent "\r\nHost: example.com\r\n")
+        check "SyncClient request has Accept-Encoding" (containsCi sent "\r\nAccept-Encoding: gzip, deflate, br\r\n")
+        check "SyncClient request has Connection: close" (containsCi sent "\r\nConnection: close\r\n")
+
+    // 2. HTTPS scheme + custom port + IPv4 literal
+    let rawResp2 = ascii "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+    let conn2, _, getTarget2, _ = makeOneShotConnector rawResp2 64
+    match SyncClient.fetchWith conn2 (makeReq "https://127.0.0.1:8443/api") with
+    | Error e -> check ("SyncClient https GET: " + e) false
+    | Ok r ->
+        check "SyncClient https target" (getTarget2 () = ("127.0.0.1", 8443, true))
+        check "SyncClient https body" (fromUtf8 r.Body = "ok")
+
+    // 3. Transfer-Encoding: chunked (byte-by-byte)
+    let rawResp3 =
+        ascii "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=1\r\nHello\r\n7\r\n World!\r\n0\r\nX-Trailer: yes\r\n\r\n"
+    let conn3, _, _, _ = makeOneShotConnector rawResp3 1
+    match SyncClient.fetchWith conn3 (makeReq "http://example.com/chunked") with
+    | Error e -> check ("SyncClient chunked GET: " + e) false
+    | Ok r -> check "SyncClient chunked body" (fromUtf8 r.Body = "Hello World!")
+
+    // 4. Close-delimited body
+    let rawResp4 = ascii "HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\nclose-delimited-payload"
+    let conn4, _, _, _ = makeOneShotConnector rawResp4 7
+    match SyncClient.fetchWith conn4 (makeReq "http://example.com/close") with
+    | Error e -> check ("SyncClient close-delimited GET: " + e) false
+    | Ok r -> check "SyncClient close-delimited body" (fromUtf8 r.Body = "close-delimited-payload")
+
+    // 5. Streaming decompression: gzip, deflate (zlib & raw), br
+    let payload = utf8 (String.replicate 200 "The quick brown fox jumps over the lazy dog. ")
+    let testEnc enc (compressed: byte[]) =
+        let hdr = ascii (sprintf "HTTP/1.1 200 OK\r\nContent-Encoding: %s\r\nContent-Length: %d\r\n\r\n" enc compressed.Length)
+        let conn, _, _, _ = makeOneShotConnector (concatBytes [ hdr; compressed ]) 13
+        match SyncClient.fetchWith conn (makeReq ("http://example.com/" + enc)) with
+        | Error e -> check ("SyncClient " + enc + " decompress: " + e) false
+        | Ok r -> check ("SyncClient " + enc + " decompress exact") (r.Body = payload)
+    testEnc "gzip" (gzipCompress payload)
+    testEnc "deflate" (zlibCompress payload)
+    let rawDf = rawDeflateCompress payload
+    let hdrRaw = ascii (sprintf "HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\nContent-Length: %d\r\n\r\n" rawDf.Length)
+    let connRaw, _, _, _ = makeOneShotConnector (concatBytes [ hdrRaw; rawDf ]) 17
+    match SyncClient.fetchWith connRaw (makeReq "http://example.com/raw-deflate") with
+    | Error e -> check ("SyncClient raw deflate fallback: " + e) false
+    | Ok r -> check "SyncClient raw deflate fallback exact" (r.Body = payload)
+    testEnc "br" (brotliCompress payload)
+
+    // 6. Decompression bomb protection (MaxResponseBytes)
+    let big = Array.create (200 * 1024) (byte 'A')
+    let testBomb enc (compressed: byte[]) =
+        let hdr = ascii (sprintf "HTTP/1.1 200 OK\r\nContent-Encoding: %s\r\nContent-Length: %d\r\n\r\n" enc compressed.Length)
+        let conn, _, _, _ = makeOneShotConnector (concatBytes [ hdr; compressed ]) 64
+        let req = { makeReq "http://example.com/bomb" with MaxResponseBytes = 4096 }
+        match SyncClient.fetchWith conn req with
+        | Ok _ -> check ("SyncClient " + enc + " bomb rejected") false
+        | Error _ -> check ("SyncClient " + enc + " bomb rejected") true
+    testBomb "gzip" (gzipCompress big)
+    testBomb "deflate" (zlibCompress big)
+    testBomb "br" (brotliCompress big)
+
+    let hdrBig = ascii "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n"
+    let connBig, _, _, _ = makeOneShotConnector (concatBytes [ hdrBig; Array.create 100 0x42uy ]) 64
+    match SyncClient.fetchWith connBig { makeReq "http://example.com/big" with MaxResponseBytes = 50 } with
+    | Ok _ -> check "SyncClient uncompressed max bytes rejected" false
+    | Error _ -> check "SyncClient uncompressed max bytes rejected" true
+
+    // 7. Strict URL parsing & rejection
+    let dummyConn : SyncClient.SyncConnector = fun _ _ _ _ -> Error "should not connect"
+    for bad in [ "file:///etc/passwd"; "javascript:alert(1)"; "ftp://example.com/"; "http://user:pass@example.com/"; "http://example.com:99999/"; "http://example.com/\r\nbad" ] do
+        match SyncClient.fetchWith dummyConn (makeReq bad) with
+        | Ok _ -> check ("SyncClient reject bad URL: " + bad) false
+        | Error _ -> check ("SyncClient reject bad URL: " + bad) true
+
+    // 8. Redirects (301/302/303/307/308, relative, POST->GET, header strip, loop cap)
+    let conn303, reqs303 = makeScriptedConnector (fun idx _ _ _ _ ->
+        match idx with
+        | 0 -> ascii "HTTP/1.1 303 See Other\r\nLocation: ../done?ok=1#sec\r\nContent-Length: 0\r\n\r\n"
+        | _ -> ascii "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone")
+    let postReq =
+        { makeReq "http://example.com/a/b/submit" with
+            Method = "POST"
+            Headers = [ ("Authorization", "Bearer tok"); ("Cookie", "sid=1"); ("Content-Type", "text/plain") ]
+            Body = Some (ascii "payload") }
+    match SyncClient.fetchWith conn303 postReq with
+    | Error e -> check ("SyncClient 303 redirect: " + e) false
+    | Ok r ->
+        check "SyncClient 303 final status" (r.Status = 200)
+        check "SyncClient 303 final url" (r.FinalUrl = "http://example.com/a/done?ok=1")
+        let (_, _, _, r1) = reqs303.[1]
+        check "SyncClient 303 rewrites POST->GET" (r1.StartsWith("GET /a/done?ok=1 HTTP/1.1\r\n"))
+        check "SyncClient 303 strips Content-Type" (not (containsCi r1 "Content-Type"))
+        check "SyncClient 303 strips Content-Length" (not (containsCi r1 "Content-Length"))
+        check "SyncClient 303 same-origin keeps Authorization" (containsCi r1 "Authorization: Bearer tok")
+        check "SyncClient 303 same-origin keeps Cookie" (containsCi r1 "Cookie: sid=1")
+
+    for code in [ 301; 302 ] do
+        let conn, reqs = makeScriptedConnector (fun idx _ _ _ _ ->
+            match idx with
+            | 0 -> ascii (sprintf "HTTP/1.1 %d Redirect\r\nLocation: https://other.test/final\r\nContent-Length: 0\r\n\r\n" code)
+            | _ -> ascii "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        let req =
+            { makeReq "http://example.com/start" with
+                Method = "POST"
+                Headers = [ ("Authorization", "Bearer secret"); ("Cookie", "c=1") ]
+                Body = Some (ascii "abc") }
+        match SyncClient.fetchWith conn req with
+        | Error e -> check (sprintf "SyncClient %d cross-origin redirect: %s" code e) false
+        | Ok r ->
+            check (sprintf "SyncClient %d final url" code) (r.FinalUrl = "https://other.test/final")
+            let (h, p, tls, r1) = reqs.[1]
+            check (sprintf "SyncClient %d switched to tls" code) ((h, p, tls) = ("other.test", 443, true))
+            check (sprintf "SyncClient %d rewrites POST->GET" code) (r1.StartsWith("GET /final HTTP/1.1\r\n"))
+            check (sprintf "SyncClient %d strips Authorization" code) (not (containsCi r1 "Authorization"))
+            check (sprintf "SyncClient %d strips Cookie" code) (not (containsCi r1 "Cookie"))
+
+    for code in [ 307; 308 ] do
+        let conn, reqs = makeScriptedConnector (fun idx _ _ _ _ ->
+            match idx with
+            | 0 -> ascii (sprintf "HTTP/1.1 %d Preserve\r\nLocation: /target\r\nContent-Length: 0\r\n\r\n" code)
+            | _ -> ascii "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        let req = { makeReq "http://example.com/src" with Method = "POST"; Body = Some (ascii "keepme") }
+        match SyncClient.fetchWith conn req with
+        | Error e -> check (sprintf "SyncClient %d redirect: %s" code e) false
+        | Ok _ ->
+            let (_, _, _, r1) = reqs.[1]
+            check (sprintf "SyncClient %d preserves POST" code) (r1.StartsWith("POST /target HTTP/1.1\r\n"))
+            check (sprintf "SyncClient %d preserves body" code) (r1.EndsWith("\r\n\r\nkeepme"))
+
+    let connLoop, _ = makeScriptedConnector (fun _ _ _ _ _ ->
+        ascii "HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\n\r\n")
+    match SyncClient.fetchWith connLoop { makeReq "http://example.com/loop" with MaxRedirects = 3 } with
+    | Ok _ -> check "SyncClient redirect loop rejected" false
+    | Error _ -> check "SyncClient redirect loop rejected" true
+
+    let connFile, _ = makeScriptedConnector (fun _ _ _ _ _ ->
+        ascii "HTTP/1.1 302 Found\r\nLocation: file:///etc/passwd\r\nContent-Length: 0\r\n\r\n")
+    match SyncClient.fetchWith connFile (makeReq "http://example.com/evil") with
+    | Ok _ -> check "SyncClient redirect to file:// rejected" false
+    | Error _ -> check "SyncClient redirect to file:// rejected" true
+
+    // 9. HTTP smuggling / malformed header rejection
+    let badCases =
+        [ "bare LF", "HTTP/1.1 200 OK\nContent-Length: 0\r\n\r\n"
+          "TE + CL", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n"
+          "conflicting CL", "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello"
+          "obs-fold", "HTTP/1.1 200 OK\r\nX-A: 1\r\n continued\r\nContent-Length: 0\r\n\r\n" ]
+    for name, raw in badCases do
+        let conn, _, _, _ = makeOneShotConnector (ascii raw) 64
+        match SyncClient.fetchWith conn (makeReq "http://example.com/") with
+        | Ok _ -> check ("SyncClient reject " + name) false
+        | Error _ -> check ("SyncClient reject " + name) true
+
+    // 10. WebSocket handshake + frames (text/binary/frag/16-bit/ping/pong/close)
+    let rfcNonce = Convert.FromBase64String("dGhlIHNhbXBsZSBub25jZQ==")
+    let rfcAccept = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    let sentFrames = ResizeArray<byte[]>()
+    let bigBin = Array.init 300 (fun i -> byte (i &&& 0xFF))
+    let serverTail =
+        concatBytes
+            [ encodeServerWsFrame 0x1uy true (utf8 "hi 🌍")
+              encodeServerWsFrame 0x1uy false (utf8 "hel")
+              encodeServerWsFrame 0x0uy true (utf8 "lo")
+              encodeServerWsFrame 0x2uy true bigBin
+              encodeServerWsFrame 0x9uy true (ascii "p1")
+              encodeServerWsFrame 0xAuy true (ascii "p2")
+              encodeServerWsFrame 0x8uy true (concatBytes [ [| 0x03uy; 0xE8uy |]; utf8 "bye" ]) ]
+    let serverResp =
+        concatBytes
+            [ ascii (sprintf "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\nSec-WebSocket-Protocol: chat\r\n\r\n" rfcAccept)
+              serverTail ]
+    let mutable rOff = 0
+    let mutable reqCaptured = ""
+    let wsConn : SyncClient.SyncConnector = fun _ _ _ _ ->
+        Ok { Send = fun buf off len ->
+                 let copy = Array.zeroCreate<byte> len
+                 Array.Copy(buf, off, copy, 0, len)
+                 if reqCaptured = "" then reqCaptured <- fromAscii copy
+                 else sentFrames.Add copy
+                 Ok len
+             Recv = fun buf off len ->
+                 if rOff >= serverResp.Length then Ok 0
+                 else
+                     let n = min (min len 11) (serverResp.Length - rOff)
+                     Array.Copy(serverResp, rOff, buf, off, n)
+                     rOff <- rOff + n
+                     Ok n
+             Close = fun () -> () }
+    let rng n = if n = 16 then rfcNonce else [| 0x11uy; 0x22uy; 0x33uy; 0x44uy |]
+    match SyncClient.wsConnectWithRng wsConn rng "wss://example.com/ws" [] [ "chat"; "superchat" ] 5000 with
+    | Error e -> check ("SyncClient ws connect: " + e) false
+    | Ok ws ->
+        check "SyncClient ws upgrade request has key" (containsCi reqCaptured "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n")
+        check "SyncClient ws negotiated subprotocol" (ws.NegotiatedProtocol = Some "chat")
+        check "SyncClient ws recv text+utf8" (SyncClient.wsRecv ws = Ok (SyncClient.WsText "hi 🌍"))
+        check "SyncClient ws recv fragmented text" (SyncClient.wsRecv ws = Ok (SyncClient.WsText "hello"))
+        match SyncClient.wsRecv ws with
+        | Ok (SyncClient.WsBinary b) -> check "SyncClient ws recv 16-bit binary" (b = bigBin)
+        | _ -> check "SyncClient ws recv 16-bit binary" false
+        match SyncClient.wsRecv ws with
+        | Ok (SyncClient.WsPing b) -> check "SyncClient ws recv ping" (b = ascii "p1")
+        | _ -> check "SyncClient ws recv ping" false
+        match SyncClient.wsRecv ws with
+        | Ok (SyncClient.WsPong b) -> check "SyncClient ws recv pong" (b = ascii "p2")
+        | _ -> check "SyncClient ws recv pong" false
+        check "SyncClient ws send text" (SyncClient.wsSend ws (SyncClient.WsText "client") = Ok ())
+        let (op, fin, pay) = decodeClientWsFrame sentFrames.[0]
+        check "SyncClient ws client text masked frame" ((op, fin, pay) = (0x1uy, true, utf8 "client"))
+        check "SyncClient ws send ping" (SyncClient.wsSend ws (SyncClient.WsPing (ascii "hey")) = Ok ())
+        let (pop, pfin, ppay) = decodeClientWsFrame sentFrames.[1]
+        check "SyncClient ws client ping masked frame" ((pop, pfin, ppay) = (0x9uy, true, ascii "hey"))
+        check "SyncClient ws recv close" (SyncClient.wsRecv ws = Ok (SyncClient.WsClose(1000us, "bye")))
+        check "SyncClient ws close ok" (SyncClient.wsClose ws 1000us "bye" = Ok ())
+
+    let badAcceptResp =
+        ascii "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: WRONG=\r\n\r\n"
+    let badConn, _, _, _ = makeOneShotConnector badAcceptResp 64
+    match SyncClient.wsConnectWithRng badConn rng "ws://example.com/ws" [] [] 5000 with
+    | Ok _ -> check "SyncClient ws bad accept rejected" false
+    | Error _ -> check "SyncClient ws bad accept rejected" true
+
+    let validAccept = computeRfc6455Accept "dGhlIHNhbXBsZSBub25jZQ=="
+    let maskedSrv = concatBytes [ ascii (sprintf "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n" validAccept); [| 0x81uy; 0x82uy; 1uy; 2uy; 3uy; 4uy; 0x41uy; 0x42uy |] ]
+    let mConn, _, _, _ = makeOneShotConnector maskedSrv 64
+    match SyncClient.wsConnectWithRng mConn rng "ws://example.com/ws" [] [] 5000 with
+    | Error e -> check ("SyncClient ws masked connect: " + e) false
+    | Ok ws ->
+        match SyncClient.wsRecv ws with
+        | Ok _ -> check "SyncClient ws server masked frame rejected" false
+        | Error _ -> check "SyncClient ws server masked frame rejected" true
+
 [<EntryPoint>]
 let main _ =
     testHeadersAndSmuggling ()
@@ -824,6 +1205,7 @@ let main _ =
     testDecompress ()
     testNetCapabilityInterception ()
     testSansIoCores ()
+    testSyncClient ()
     testHttpLoopbackAndChunked ()
     testProxiesAndDowngrade ()
     testTlsPipelineAndWs ()

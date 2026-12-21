@@ -2,6 +2,7 @@
 module Rbt.Http.TextEncoding
 
 open System
+#if !RBT
 open System.Buffers
 open System.Text
 
@@ -175,6 +176,149 @@ type IncrementalTextDecoder(encoding: Encoding) =
                 charBuf <- Array.empty<char>
                 if old.Length > 0 then
                     ArrayPool<char>.Shared.Return(old)
+#else
+let utf8ByteCount (text: string) : int =
+    if isNull text || text.Length = 0 then 0
+    else
+        let mutable total = 0
+        let mutable i = 0
+        while i < text.Length do
+            let c = int text.[i]
+            let cp =
+                if c >= 0xD800 && c <= 0xDBFF && i + 1 < text.Length then
+                    let lo = int text.[i + 1]
+                    if lo >= 0xDC00 && lo <= 0xDFFF then
+                        i <- i + 1
+                        0x10000 + ((c - 0xD800) <<< 10) + (lo - 0xDC00)
+                    else 0xFFFD
+                elif c >= 0xD800 && c <= 0xDFFF then 0xFFFD
+                else c
+            if cp < 0x80 then total <- total + 1
+            elif cp < 0x800 then total <- total + 2
+            elif cp < 0x10000 then total <- total + 3
+            else total <- total + 4
+            i <- i + 1
+        total
+
+/// Write ASCII text directly into `dest`, validating no CTL (< 0x20 except optional tab)
+/// or DEL (0x7F) or non-ASCII bytes appear. Returns false if any character is rejected.
+let writeAscii (text: string) (allowTab: bool) (dest: SlabBuffer) : bool =
+    if isNull text || text.Length = 0 then true
+    else
+        let n = text.Length
+        let dst = dest.GetWritableArray(n)
+        let off = dest.WriteOffset
+        let mutable ok = true
+        let mutable i = 0
+        while ok && i < n do
+            let code = int text.[i]
+            if code > 0x7F || code = 0x7F || (code < 0x20 && not (allowTab && code = 0x09)) then
+                ok <- false
+            else
+                dst.[off + i] <- byte code
+                i <- i + 1
+        if ok then dest.Advance(n)
+        ok
+
+/// Write an ASCII byte literal directly into `dest`.
+let writeLiteral (bytes: ReadOnlySpan<byte>) (dest: SlabBuffer) =
+    dest.WriteBytes(bytes)
+
+/// Write a non-negative integer as ASCII decimal directly into `dest`.
+let writeInt (value: int) (dest: SlabBuffer) =
+    if value = 0 then
+        dest.WriteByte(byte '0')
+    else
+        let tmp = Array.zeroCreate<byte> 16
+        let mutable p = tmp.Length
+        let mutable n = value
+        if n < 0 then
+            dest.WriteByte(byte '-')
+            n <- -n
+        while n > 0 do
+            p <- p - 1
+            tmp.[p] <- byte (int '0' + (n % 10))
+            n <- n / 10
+        dest.WriteBytes(tmp, p, tmp.Length - p)
+
+/// Encode a UTF-16 string directly into `dest` as UTF-8.
+let writeUtf8 (text: string) (dest: SlabBuffer) : int =
+    if isNull text || text.Length = 0 then 0
+    else
+        let mutable written = 0
+        let mutable i = 0
+        while i < text.Length do
+            let c = int text.[i]
+            let cp =
+                if c >= 0xD800 && c <= 0xDBFF && i + 1 < text.Length then
+                    let lo = int text.[i + 1]
+                    if lo >= 0xDC00 && lo <= 0xDFFF then
+                        i <- i + 1
+                        0x10000 + ((c - 0xD800) <<< 10) + (lo - 0xDC00)
+                    else 0xFFFD
+                elif c >= 0xD800 && c <= 0xDFFF then 0xFFFD
+                else c
+            if cp < 0x80 then
+                dest.WriteByte(byte cp)
+                written <- written + 1
+            elif cp < 0x800 then
+                dest.WriteByte(byte (0xC0 ||| (cp >>> 6)))
+                dest.WriteByte(byte (0x80 ||| (cp &&& 0x3F)))
+                written <- written + 2
+            elif cp < 0x10000 then
+                dest.WriteByte(byte (0xE0 ||| (cp >>> 12)))
+                dest.WriteByte(byte (0x80 ||| ((cp >>> 6) &&& 0x3F)))
+                dest.WriteByte(byte (0x80 ||| (cp &&& 0x3F)))
+                written <- written + 3
+            else
+                dest.WriteByte(byte (0xF0 ||| (cp >>> 18)))
+                dest.WriteByte(byte (0x80 ||| ((cp >>> 12) &&& 0x3F)))
+                dest.WriteByte(byte (0x80 ||| ((cp >>> 6) &&& 0x3F)))
+                dest.WriteByte(byte (0x80 ||| (cp &&& 0x3F)))
+                written <- written + 4
+            i <- i + 1
+        written
+#endif
+
+/// Pure-F# UTF-8 encoder (replaces unpaired surrogates with U+FFFD).
+let encodeUtf8 (text: string) : byte[] =
+    if isNull text || text.Length = 0 then Array.empty<byte>
+    else
+        let out = ResizeArray<byte>(text.Length)
+        let mutable i = 0
+        while i < text.Length do
+            let c = int text.[i]
+            let cp =
+                if c >= 0xD800 && c <= 0xDBFF && i + 1 < text.Length then
+                    let lo = int text.[i + 1]
+                    if lo >= 0xDC00 && lo <= 0xDFFF then
+                        i <- i + 1
+                        0x10000 + ((c - 0xD800) <<< 10) + (lo - 0xDC00)
+                    else 0xFFFD
+                elif c >= 0xD800 && c <= 0xDFFF then 0xFFFD
+                else c
+            if cp < 0x80 then
+                out.Add(byte cp)
+            elif cp < 0x800 then
+                out.Add(byte (0xC0 ||| (cp >>> 6)))
+                out.Add(byte (0x80 ||| (cp &&& 0x3F)))
+            elif cp < 0x10000 then
+                out.Add(byte (0xE0 ||| (cp >>> 12)))
+                out.Add(byte (0x80 ||| ((cp >>> 6) &&& 0x3F)))
+                out.Add(byte (0x80 ||| (cp &&& 0x3F)))
+            else
+                out.Add(byte (0xF0 ||| (cp >>> 18)))
+                out.Add(byte (0x80 ||| ((cp >>> 12) &&& 0x3F)))
+                out.Add(byte (0x80 ||| ((cp >>> 6) &&& 0x3F)))
+                out.Add(byte (0x80 ||| (cp &&& 0x3F)))
+            i <- i + 1
+        let arr = Array.zeroCreate<byte> out.Count
+        for j = 0 to out.Count - 1 do arr.[j] <- out.[j]
+        arr
+
+/// Pure-F# UTF-8 decoder with U+FFFD replacement on malformed sequences.
+let decodeUtf8Lossy (buf: byte[]) (off: int) (len: int) : string =
+    RbtBytes.decodeUtf8 buf off len
 
 /// Incremental RFC 3629 UTF-8 validator (rejects overlong sequences, surrogates
 /// U+D800..U+DFFF, and code points > U+10FFFF) usable across fragmented frames.

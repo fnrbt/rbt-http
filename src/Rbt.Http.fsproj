@@ -2,7 +2,7 @@
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <PackageId>Rbt.Http</PackageId>
-    <Version>0.2.0</Version>
+    <Version>0.2.1</Version>
     <Description>Zero-copy HTTP/1.1 client, proxy tunneling, streaming decompression/encoding pipelines, and RFC 6455 WebSocket client built directly on Rbt.Tls and Rbt.Stdlib.</Description>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <RbtTlsVersion Condition="'$(RbtTlsVersion)' == ''">0.3.0</RbtTlsVersion>
@@ -21,6 +21,7 @@
     <Compile Include="Headers.fs" />
     <Compile Include="Http1Core.fs" />
     <Compile Include="WebSocketCore.fs" />
+    <Compile Include="SyncClient.fs" />
     <Compile Include="Transport.fs" />
     <Compile Include="Decompress.fs" />
     <Compile Include="Http1.fs" />
