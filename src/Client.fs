@@ -53,128 +53,18 @@ type FetchResponse internal (status: int, reason: ByteView, effectiveUrl: Uri, h
 /// Isolated HTTP/1.1 client: owns one TLS 1.3 session-ticket cache and one
 /// cleartext/TLS-segregated keep-alive connection pool.
 type FetchClient(proxyConfig: ProxyConfig, defaultDecompress: bool, defaultHeaders: (string * string) list, defaultTimeout: TimeSpan voption,
-                 ?beforeHop: (RequestContext -> Result<unit, string>), ?afterHop: (Uri -> int -> HeaderBlock -> unit)) =
+                 ?beforeHop: (RequestContext -> Result<unit, string>), ?afterHop: (Uri -> int -> HeaderBlock -> unit),
+                 ?netCapability: INetCapability) =
+    let netCap = defaultArg netCapability DotNetNetCapability.Default
     let tlsCtx = TlsClientContext([ "http/1.1" ])
-    let pool = new ConnectionPool(tlsCtx, maxPerOrigin = 8, idleTimeoutMs = 60_000L)
+    let pool = new ConnectionPool(tlsCtx, netCap, maxPerOrigin = 8, idleTimeoutMs = 60_000L)
     let mutable disposed = 0
-
-    let isRedirectStatus (status: int) =
-        match status with
-        | 300 | 301 | 302 | 303 | 307 | 308 -> true
-        | _ -> false
-
-    let tryRedirectTarget (current: Uri) (status: int) (headers: HeaderBlock) (allowDowngrade: bool) : Uri option =
-        if not (isRedirectStatus status) then None
-        else
-            match headers.TryGetString(HeaderNames.Location()) with
-            | None | Some "" -> None
-            | Some locStr ->
-                let mutable locUri = Unchecked.defaultof<Uri>
-                if not (Uri.TryCreate(locStr, UriKind.RelativeOrAbsolute, &locUri)) then None
-                else
-                    let mutable nextUri = Unchecked.defaultof<Uri>
-                    if not (Uri.TryCreate(current, locUri, &nextUri)) then None
-                    else
-                        let curScheme = current.Scheme.ToLowerInvariant()
-                        let nextScheme = nextUri.Scheme.ToLowerInvariant()
-                        let schemeAllowed =
-                            nextScheme = "https"
-                            || (nextScheme = "http" && (curScheme = "http" || allowDowngrade))
-                        if not schemeAllowed then None
-                        elif current.Fragment <> "" && not (locStr.Contains('#')) then
-                            Some (UriBuilder(nextUri, Fragment = current.Fragment).Uri)
-                        else
-                            Some nextUri
-
-    let stripRedirectHeaders (headers: ResizeArray<string * string>) =
-        let mutable i = headers.Count - 1
-        while i >= 0 do
-            let name = fst headers.[i]
-            if name.Equals("Authorization", StringComparison.OrdinalIgnoreCase)
-               || name.Equals("Proxy-Authorization", StringComparison.OrdinalIgnoreCase)
-               || name.Equals("Cookie", StringComparison.OrdinalIgnoreCase)
-               || name.Equals("Host", StringComparison.OrdinalIgnoreCase) then
-                headers.RemoveAt(i)
-            i <- i - 1
-
-    let stripBodyHeaders (headers: ResizeArray<string * string>) =
-        let mutable i = headers.Count - 1
-        while i >= 0 do
-            let name = fst headers.[i]
-            if name.Equals("Content-Type", StringComparison.OrdinalIgnoreCase)
-               || name.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)
-               || name.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase) then
-                headers.RemoveAt(i)
-            i <- i - 1
-
-    let hasHeader (headers: ResizeArray<string * string>) (name: string) =
-        let mutable found = false
-        for i in 0 .. headers.Count - 1 do
-            if not found && (fst headers.[i]).Equals(name, StringComparison.OrdinalIgnoreCase) then
-                found <- true
-        found
 
     let serializeRequestHead (methodName: HttpMethod) (uri: Uri) (proxy: ProxyTarget) (headers: ResizeArray<string * string>)
                              (body: RequestBody) (wantDecompress: bool) (dest: SlabBuffer) : Result<ReadOnlyMemory<byte> list, string> =
         let target = Http1Framing.formatRequestTarget uri proxy
         let authority = Http1Framing.formatHostAuthority uri
-        match HeaderWriter.writeRequestLine methodName.AsString target dest with
-        | Error msg -> Error msg
-        | Ok () ->
-            let mutable err : string option = None
-            if not (hasHeader headers "Host") then
-                match HeaderWriter.writeHeaderLiteral (HeaderNames.Host()) authority dest with
-                | Error msg -> err <- Some msg
-                | Ok () -> ()
-            if err.IsNone && wantDecompress && not (hasHeader headers "Accept-Encoding") then
-                HeaderWriter.writeHeaderPairLiteral (HeaderNames.AcceptEncoding()) "gzip, deflate, br"B dest
-
-            let mutable bodySegs : ReadOnlyMemory<byte> list = []
-            let mutable bodyLen = 0L
-            let mutable inlineUtf8Body : string option = None
-            let mutable defaultCt : string voption = ValueNone
-            match body with
-            | Empty -> ()
-            | Bytes mem ->
-                bodyLen <- int64 mem.Length
-                if not mem.IsEmpty then bodySegs <- [ mem ]
-            | Segments segs ->
-                for s in segs do bodyLen <- bodyLen + int64 s.Length
-                bodySegs <- segs |> List.filter (fun s -> not s.IsEmpty)
-            | Utf8Text(text, ctOpt) ->
-                defaultCt <- match ctOpt with ValueSome s -> ValueSome s | ValueNone -> ValueSome "text/plain; charset=utf-8"
-                if not (String.IsNullOrEmpty text) then
-                    bodyLen <- int64 (TextEncoding.utf8ByteCount text)
-                    inlineUtf8Body <- Some text
-
-            let mutable i = 0
-            while err.IsNone && i < headers.Count do
-                let (k, v) = headers.[i]
-                match HeaderWriter.writeHeader k v dest with
-                | Error msg -> err <- Some msg
-                | Ok () -> ()
-                i <- i + 1
-
-            if err.IsNone && (bodyLen > 0L || (match body with Empty -> false | _ -> true)) then
-                if not (hasHeader headers "Content-Length") && not (hasHeader headers "Transfer-Encoding") then
-                    match HeaderWriter.writeHeaderLiteral (HeaderNames.ContentLength()) (string bodyLen) dest with
-                    | Error msg -> err <- Some msg
-                    | Ok () -> ()
-                match defaultCt with
-                | ValueSome ct when not (hasHeader headers "Content-Type") ->
-                    match HeaderWriter.writeHeaderLiteral (HeaderNames.ContentType()) ct dest with
-                    | Error msg -> err <- Some msg
-                    | Ok () -> ()
-                | _ -> ()
-
-            match err with
-            | Some msg -> Error msg
-            | None ->
-                HeaderWriter.writeEndOfHeaders dest
-                match inlineUtf8Body with
-                | Some text -> TextEncoding.writeUtf8 (text.AsSpan()) dest |> ignore
-                | None -> ()
-                Ok bodySegs
+        Http1Core.serializeRequestHead methodName target authority headers body wantDecompress dest
 
     let sendSingleHopAsync (methodName: HttpMethod) (uri: Uri) (headers: ResizeArray<string * string>)
                            (body: RequestBody) (wantDecompress: bool) (ct: CancellationToken) =
@@ -263,6 +153,7 @@ type FetchClient(proxyConfig: ProxyConfig, defaultDecompress: bool, defaultHeade
 
     member _.TlsContext = tlsCtx
     member _.ProxyConfig = proxyConfig
+    member _.NetCapability = netCap
 
     member _.SendAsync(request: FetchRequest, ct: CancellationToken) : Task<Result<FetchResponse, FetchError>> =
         task {
@@ -291,7 +182,7 @@ type FetchClient(proxyConfig: ProxyConfig, defaultDecompress: bool, defaultHeade
                 let headers = ResizeArray<string * string>()
                 for (k, v) in request.Headers do headers.Add(k, v)
                 for (k, v) in defaultHeaders do
-                    if not (hasHeader headers k) then headers.Add(k, v)
+                    if not (Http1Core.hasHeader headers k) then headers.Add(k, v)
 
                 let mutable remainingHops = maxHops
                 let mutable hop = 0
@@ -321,15 +212,15 @@ type FetchClient(proxyConfig: ProxyConfig, defaultDecompress: bool, defaultHeade
                                 match afterHop with Some f -> f curUri status respHeaders | None -> ()
                                 match request.AfterHop with ValueSome f -> f curUri status respHeaders | ValueNone -> ()
 
-                                match (if remainingHops > 0 then tryRedirectTarget curUri status respHeaders allowDowngrade else None) with
+                                match (if remainingHops > 0 then Http1Core.tryRedirectTarget curUri status respHeaders allowDowngrade else None) with
                                 | Some nextUri ->
                                     rawReader.Dispose()
                                     (respHeaders :> IDisposable).Dispose()
-                                    if (status = 303 && curMethod <> Head) || (status <= 302 && curMethod = Post) then
+                                    if Http1Core.shouldRewriteRedirectToGet status curMethod then
                                         curMethod <- Get
                                         curBody <- Empty
-                                        stripBodyHeaders headers
-                                    stripRedirectHeaders headers
+                                        Http1Core.stripBodyHeaders headers
+                                    Http1Core.stripRedirectHeaders headers
                                     curUri <- nextUri
                                     remainingHops <- remainingHops - 1
                                     hop <- hop + 1

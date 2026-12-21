@@ -9,47 +9,6 @@ open System.Threading
 open System.Threading.Tasks
 open Fsssl.TlsPipeline
 
-[<Struct>]
-type HttpMethod =
-    | Get
-    | Head
-    | Post
-    | Put
-    | Delete
-    | Patch
-    | Options
-    | Custom of string
-
-    member this.AsString =
-        match this with
-        | Get -> "GET"
-        | Head -> "HEAD"
-        | Post -> "POST"
-        | Put -> "PUT"
-        | Delete -> "DELETE"
-        | Patch -> "PATCH"
-        | Options -> "OPTIONS"
-        | Custom s -> s
-
-    static member Parse(text: string) =
-        if String.IsNullOrWhiteSpace text then Get
-        else
-            match text.Trim().ToUpperInvariant() with
-            | "GET" -> Get
-            | "HEAD" -> Head
-            | "POST" -> Post
-            | "PUT" -> Put
-            | "DELETE" -> Delete
-            | "PATCH" -> Patch
-            | "OPTIONS" -> Options
-            | other -> Custom other
-
-type RequestBody =
-    | Empty
-    | Bytes of ReadOnlyMemory<byte>
-    | Segments of ReadOnlyMemory<byte> list
-    | Utf8Text of text: string * contentType: string voption
-
 type FetchError =
     | InvalidUrl of string
     | BlockedByPolicy of string
@@ -118,7 +77,7 @@ type internal HttpConnection(key: PoolKey, transport: IByteTransport) =
         member this.Dispose() = this.Abort()
 
 /// Origin-keyed HTTP/1.1 keep-alive pool with strict cleartext/TLS isolation.
-type internal ConnectionPool(tlsCtx: TlsClientContext, maxPerOrigin: int, idleTimeoutMs: int64) =
+type internal ConnectionPool(tlsCtx: TlsClientContext, netCap: INetCapability, maxPerOrigin: int, idleTimeoutMs: int64) =
     let gate = obj()
     let idle = Dictionary<PoolKey, Queue<HttpConnection>>()
     let activeCount = Dictionary<PoolKey, int>()
@@ -159,7 +118,7 @@ type internal ConnectionPool(tlsCtx: TlsClientContext, maxPerOrigin: int, idleTi
 
     member _.DialAsync(key: PoolKey, ct: CancellationToken) : Task<HttpConnection> =
         task {
-            let! transport = TransportConnector.connectAsync tlsCtx key.IsTls key.Host key.Port key.Proxy ct
+            let! transport = TransportConnector.connectAsync netCap tlsCtx key.IsTls key.Host key.Port key.Proxy ct
             return new HttpConnection(key, transport)
         }
 
@@ -266,16 +225,9 @@ type internal ZeroCopyContentLengthReader(conn: HttpConnection, totalLength: int
         member _.Dispose() =
             finish (remaining = 0L)
 
-type private ChunkState =
-    | ReadChunkSize
-    | ReadChunkData of remaining: int64
-    | ReadChunkCrlf
-    | ReadTrailers
-    | ChunkDone
-
 /// Zero-copy incremental HTTP/1.1 chunked transfer-encoding decoder (RFC 9112 §7.1).
 type internal ChunkedBodyReader(conn: HttpConnection, keepAlive: bool, release: LeaseRelease) =
-    let mutable state = ReadChunkSize
+    let decoder = ChunkedDecoder()
     let mutable pendingConsume = 0
     let mutable released = 0
 
@@ -289,56 +241,6 @@ type internal ChunkedBodyReader(conn: HttpConnection, keepAlive: bool, release: 
             if clean then
                 flushConsume ()
             release (clean && keepAlive)
-
-    let tryParseChunkSizeLine (sp: ReadOnlySpan<byte>) : struct (int * int64) =
-        // Returns (consumedBytes, size) or (0, -1) if need more, or (-1, -1) if malformed.
-        let mutable nl = -1
-        let mutable i = 0
-        while nl < 0 && i + 1 < sp.Length do
-            if sp.[i] = 0x0Duy && sp.[i + 1] = 0x0Auy then
-                nl <- i
-            elif sp.[i] = 0x0Auy then
-                nl <- -2
-            else
-                i <- i + 1
-        if nl = -2 then struct (-1, -1L)
-        elif nl < 0 then
-            if sp.Length > 8192 then struct (-1, -1L)
-            else struct (0, -1L)
-        elif nl = 0 then
-            struct (-1, -1L)
-        else
-            let mutable size = 0L
-            let mutable sawDigit = false
-            let mutable j = 0
-            let mutable ok = true
-            while ok && j < nl do
-                let b = sp.[j]
-                if b = byte ';' || b = 0x20uy || b = 0x09uy then
-                    j <- nl // chunk extension begins
-                else
-                    let d =
-                        if b >= byte '0' && b <= byte '9' then int64 (b - byte '0')
-                        elif b >= byte 'a' && b <= byte 'f' then int64 (b - byte 'a' + 10uy)
-                        elif b >= byte 'A' && b <= byte 'F' then int64 (b - byte 'A' + 10uy)
-                        else -1L
-                    if d < 0L || size > (Int64.MaxValue - d) / 16L then
-                        ok <- false
-                    else
-                        size <- size * 16L + d
-                        sawDigit <- true
-                        j <- j + 1
-            if not ok || not sawDigit then struct (-1, -1L)
-            else struct (nl + 2, size)
-
-    let tryFindTrailerEnd (sp: ReadOnlySpan<byte>) : int =
-        let mutable nl = -1
-        let mutable i = 0
-        while nl < 0 && i + 1 < sp.Length do
-            if sp.[i] = 0x0Duy && sp.[i + 1] = 0x0Auy then nl <- i
-            elif sp.[i] = 0x0Auy then nl <- -2
-            else i <- i + 1
-        nl
 
     let fillAsync (ct: CancellationToken) =
         task {
@@ -362,51 +264,25 @@ type internal ChunkedBodyReader(conn: HttpConnection, keepAlive: bool, release: 
                         while not produced do
                             ct.ThrowIfCancellationRequested()
                             let buf = conn.ReadBuffer
-                            match state with
-                            | ChunkDone ->
+                            match decoder.Step(buf.ReadableSpan) with
+                            | EndOfBody consumed ->
+                                if consumed > 0 then buf.Consume(consumed)
                                 finish true
                                 produced <- true
-                            | ReadChunkSize ->
-                                let struct (consumed, size) = tryParseChunkSizeLine buf.ReadableSpan
-                                if consumed < 0 then
-                                    raise (InvalidDataException("Malformed HTTP chunk size"))
-                                elif consumed = 0 then
-                                    do! fillAsync ct
+                            | ChunkData(offset, length, consumed) ->
+                                if offset > 0 then
+                                    buf.Consume(offset)
+                                    result <- buf.ReadableMemory.Slice(0, length)
+                                    pendingConsume <- consumed - offset
                                 else
-                                    buf.Consume(consumed)
-                                    state <- if size = 0L then ReadTrailers else ReadChunkData size
-                            | ReadChunkData rem ->
-                                if buf.ReadableLength = 0 then
-                                    do! fillAsync ct
-                                else
-                                    let take = int (min (int64 buf.ReadableLength) rem)
-                                    result <- buf.ReadableMemory.Slice(0, take)
-                                    pendingConsume <- take
-                                    let nextRem = rem - int64 take
-                                    state <- if nextRem = 0L then ReadChunkCrlf else ReadChunkData nextRem
-                                    produced <- true
-                            | ReadChunkCrlf ->
-                                if buf.ReadableLength < 2 then
-                                    do! fillAsync ct
-                                else
-                                    let sp = buf.ReadableSpan
-                                    if sp.[0] <> 0x0Duy || sp.[1] <> 0x0Auy then
-                                        raise (InvalidDataException("Missing CRLF after HTTP chunk data"))
-                                    buf.Consume(2)
-                                    state <- ReadChunkSize
-                            | ReadTrailers ->
-                                let nl = tryFindTrailerEnd buf.ReadableSpan
-                                if nl = -2 then
-                                    raise (InvalidDataException("Malformed HTTP chunk trailer"))
-                                elif nl < 0 then
-                                    if buf.ReadableLength > 65536 then
-                                        raise (InvalidDataException("HTTP chunk trailers too large"))
-                                    do! fillAsync ct
-                                elif nl = 0 then
-                                    buf.Consume(2)
-                                    state <- ChunkDone
-                                else
-                                    buf.Consume(nl + 2)
+                                    result <- buf.ReadableMemory.Slice(0, length)
+                                    pendingConsume <- consumed
+                                produced <- true
+                            | NeedMoreBytes consumed ->
+                                if consumed > 0 then buf.Consume(consumed)
+                                do! fillAsync ct
+                            | ChunkError msg ->
+                                raise (InvalidDataException(msg))
                         return result
                     with ex ->
                         finish false
@@ -414,7 +290,7 @@ type internal ChunkedBodyReader(conn: HttpConnection, keepAlive: bool, release: 
             })
 
         member _.Dispose() =
-            finish (match state with ChunkDone -> true | _ -> false)
+            finish decoder.IsDone
 
 /// Zero-copy EOF-delimited HTTP/1.x body reader (connection is never reused).
 type internal CloseDelimitedBodyReader(conn: HttpConnection, release: LeaseRelease) =
@@ -473,67 +349,21 @@ type internal CloseDelimitedBodyReader(conn: HttpConnection, release: LeaseRelea
         member _.Dispose() =
             finish ()
 
-[<Struct>]
-type internal BodyFraming =
-    | FrameNoBody
-    | FrameEmpty
-    | FrameContentLength of int64
-    | FrameChunked
-    | FrameCloseDelimited
-
 module internal Http1Framing =
     /// RFC 9112 §6.3 strict message-length validation (prevents request/response smuggling).
     let validateAndClassify (methodName: HttpMethod) (status: int) (versionMinor: int) (headers: HeaderBlock) =
-        let hasTe = headers.TryGetFirst(HeaderNames.TransferEncoding()).IsSome
-        let isChunked = headers.HasTokenIgnoreCase(HeaderNames.TransferEncoding(), "chunked"B)
-        let mutable clCount = 0
-        let mutable clValue = -1L
-        let mutable clError : string option = None
-
-        headers.IterValues(HeaderNames.ContentLength(), fun v ->
-            match v.TrimOws().TryParseInt64() with
-            | ValueNone -> clError <- Some "Invalid Content-Length header"
-            | ValueSome n ->
-                if clCount = 0 then clValue <- n
-                elif n <> clValue then clError <- Some "Conflicting duplicate Content-Length headers"
-                clCount <- clCount + 1)
-
-        if clError.IsSome then Error clError.Value
-        elif hasTe && clCount > 0 then Error "Response contains both Transfer-Encoding and Content-Length"
-        elif hasTe && not isChunked then Error "Unsupported Transfer-Encoding in response"
-        else
-            let keepAlive =
-                if headers.HasTokenIgnoreCase(HeaderNames.Connection(), "close"B) then false
-                elif versionMinor >= 1 then true
-                else headers.HasTokenIgnoreCase(HeaderNames.Connection(), "keep-alive"B)
-            let noBody =
-                methodName = Head
-                || (status >= 100 && status < 200)
-                || status = 204
-                || status = 304
-            if noBody then Ok (FrameNoBody, keepAlive)
-            elif isChunked then Ok (FrameChunked, keepAlive)
-            elif clCount > 0 then
-                if clValue = 0L then Ok (FrameEmpty, keepAlive)
-                else Ok (FrameContentLength clValue, keepAlive)
-            else Ok (FrameCloseDelimited, false)
+        Http1Core.validateAndClassify methodName status versionMinor headers
 
     let formatHostAuthority (uri: Uri) =
-        let host = if uri.HostNameType = UriHostNameType.IPv6 then uri.Host else uri.IdnHost
-        if uri.IsDefaultPort then host else $"{host}:{uri.Port}"
+        Http1Core.formatHostAuthority uri
 
     let formatRequestTarget (uri: Uri) (proxy: ProxyTarget) =
-        match proxy with
-        | HttpProxy _ when uri.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase) ->
-            let left = uri.GetLeftPart(UriPartial.Query)
-            left
-        | _ ->
-            let pq = uri.PathAndQuery
-            if String.IsNullOrEmpty pq then "/" else pq
+        Http1Core.formatRequestTarget uri (match proxy with HttpProxy _ -> true | _ -> false)
 
     let mapTransportError (uri: Uri) (ex: exn) : FetchError =
         match ex with
         | :? OperationCanceledException -> Cancelled
+        | :? DnsLookupException as dex -> DnsFailure(dex.Host, dex.Detail)
         | :? AuthenticationException as aex -> TlsFailure aex.Message
         | :? InvalidDataException as dex -> ProtocolError dex.Message
         | :? FetchException as fex -> fex.Error

@@ -179,6 +179,64 @@ let private testDecompress () =
         check "gzip zip-bomb stopped at bound" (match res with Error (ResponseTooLarge(_, 65536L)) -> true | _ -> false)
     | Error msg -> check msg false
 
+    // 1-byte chunk streaming for br / gzip / zlib / raw deflate.
+    let smallPayload = Encoding.UTF8.GetBytes("The quick brown fox jumps over the lazy dog. <html><head><title>HTTP/1.1 streaming dictionary test</title></head><body>content-type application/json transfer-encoding chunked</body></html>")
+    for (enc, compressed) in [ "br", compressBrotli smallPayload; "gzip", compressGzip smallPayload; "deflate", compressZlib smallPayload; "deflate", compressRaw smallPayload ] do
+        let oneByte = [ for b in compressed -> [| b |] ]
+        use inner = new ArrayBodyReader(oneByte, ValueSome (int64 compressed.Length)) :> IBodyReader
+        let encView = ByteView(ReadOnlyMemory<byte>(ascii enc))
+        match Decompress.wrap (ValueSome encView) inner with
+        | Error msg -> check ($"{enc} 1-byte wrap: {msg}") false
+        | Ok reader ->
+            use reader = reader
+            let res = (Body.readBytesAsync "test" 1_000_000L reader CancellationToken.None).GetAwaiter().GetResult()
+            check ($"{enc} 1-byte chunk streaming ({compressed.Length} -> {smallPayload.Length} bytes)") (res = Ok smallPayload)
+
+    // Multi-member gzip (including empty middle member), whole and 1-byte chunks.
+    let m1 = compressGzip (utf8 "member-one-")
+    let mEmpty = compressGzip Array.empty<byte>
+    let m2 = compressGzip (utf8 "member-two!")
+    let multiGz = Array.concat [ m1; mEmpty; m2 ]
+    let expectedMulti = utf8 "member-one-member-two!"
+    for (label, chunks) in [ "whole", [ multiGz ]; "1-byte", [ for b in multiGz -> [| b |] ] ] do
+        use inner = new ArrayBodyReader(chunks, ValueSome (int64 multiGz.Length)) :> IBodyReader
+        match Decompress.wrap (ValueSome (ByteView(ReadOnlyMemory<byte>(ascii "gzip")))) inner with
+        | Error msg -> check ($"multi-gzip {label}: {msg}") false
+        | Ok reader ->
+            use reader = reader
+            let res = (Body.readBytesAsync "multi" 1_000_000L reader CancellationToken.None).GetAwaiter().GetResult()
+            check ($"multi-member gzip ({label})") (res = Ok expectedMulti)
+
+    // Multi-member gzip global output budget enforced across member boundaries.
+    use multiBombInner = new ArrayBodyReader([ multiGz ], ValueSome (int64 multiGz.Length)) :> IBodyReader
+    match Decompress.wrapWithLimit 15L (ValueSome (ByteView(ReadOnlyMemory<byte>(ascii "gzip")))) multiBombInner with
+    | Error msg -> check ($"multi-gzip limit wrap: {msg}") false
+    | Ok reader ->
+        use reader = reader
+        let res = (Body.readBytesAsync "multi-bomb" 1_000_000L reader CancellationToken.None).GetAwaiter().GetResult()
+        check "multi-member gzip enforces global output budget" (match res with Error (ProtocolError _) -> true | _ -> false)
+
+    // Decoder-level zip-bomb cap (wrapWithLimit).
+    use decBombInner = new ArrayBodyReader([ bomb ], ValueSome (int64 bomb.Length)) :> IBodyReader
+    match Decompress.wrapWithLimit 1024L (ValueSome (ByteView(ReadOnlyMemory<byte>(ascii "gzip")))) decBombInner with
+    | Error msg -> check ($"dec-bomb wrap: {msg}") false
+    | Ok reader ->
+        use reader = reader
+        let res = (Body.readBytesAsync "dec-bomb" 10_000_000L reader CancellationToken.None).GetAwaiter().GetResult()
+        check "decoder-level zip-bomb cap rejects over-budget stream" (match res with Error (ProtocolError _) -> true | _ -> false)
+
+    // Brotli static-dictionary-friendly English/HTML text.
+    let dictText =
+        utf8 "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>The document</title></head><body><div>The information about the international community and government services is available on this website.</div><p>Please contact us for more information about the product description and terms of service.</p></body></html>"
+    let dictBr = compressBrotli dictText
+    use dictInner = new ArrayBodyReader([ for b in dictBr -> [| b |] ], ValueSome (int64 dictBr.Length)) :> IBodyReader
+    match Decompress.wrap (ValueSome (ByteView(ReadOnlyMemory<byte>(ascii "br")))) dictInner with
+    | Error msg -> check ($"br dict wrap: {msg}") false
+    | Ok reader ->
+        use reader = reader
+        let res = (Body.readBytesAsync "br-dict" 1_000_000L reader CancellationToken.None).GetAwaiter().GetResult()
+        check ($"br static-dictionary 1-byte stream ({dictBr.Length} -> {dictText.Length} bytes)") (res = Ok dictText)
+
 let private withLoopback (handler: NetworkStream -> unit) (body: int -> unit) =
     use listener = new TcpListener(IPAddress.Loopback, 0)
     listener.Start()
@@ -536,11 +594,236 @@ let private testTlsPipelineAndWs () =
             let f3 = (ws.ReceiveFrameAsync(CancellationToken.None)).AsTask().GetAwaiter().GetResult()
             check "ws ping->pong + fragmented text + close" (t1 = "hel" && t2 = "lo" && f3 = Ok (Close(1000us, "bye"))))
 
+type private InMemoryTransport(serverBytes: byte[], onWrite: byte[] -> unit) =
+    let mutable offset = 0
+    let mutable closed = false
+    interface IByteTransport with
+        member _.FillAsync(dest, _ct) =
+            if closed || offset >= serverBytes.Length then
+                ValueTask<int>(0)
+            else
+                let take = min 7 (serverBytes.Length - offset)
+                let dst = dest.GetWritableSpan(take)
+                ReadOnlySpan<byte>(serverBytes, offset, take).CopyTo(dst)
+                (dest :> IBufferWriter<byte>).Advance(take)
+                offset <- offset + take
+                ValueTask<int>(take)
+        member _.WriteAsync(data, _ct) =
+            if not data.IsEmpty then onWrite (data.ToArray())
+            ValueTask.CompletedTask
+        member _.WriteSegmentsAsync(first, rest, _ct) =
+            if not first.IsEmpty then onWrite (first.ToArray())
+            for seg in rest do
+                if not seg.IsEmpty then onWrite (seg.ToArray())
+            ValueTask.CompletedTask
+        member _.IsConnected = not closed
+        member _.NegotiatedAlpn = None
+        member _.CloseAsync(_ct) =
+            closed <- true
+            ValueTask.CompletedTask
+        member _.Abort() = closed <- true
+        member _.Dispose() = closed <- true
+
+let private testNetCapabilityInterception () =
+    printfn "== INetCapability interception (zero ambient socket) =="
+    let resolvedHosts = ResizeArray<string>()
+    let dialedEndpoints = ResizeArray<IPAddress * int>()
+    let capturedRequest = new MemoryStream()
+    let syntheticIp = IPAddress.Parse("192.0.2.42")
+    let fakeResp = ascii "HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\nfrom-in-memory"
+    let cap =
+        { new INetCapability with
+            member _.ResolveHostAsync(host, _ct) =
+                resolvedHosts.Add(host)
+                if host = "nxdomain.invalid" then
+                    ValueTask<IPAddress[]>(Task.FromException<IPAddress[]>(IOException("no such host")))
+                else
+                    ValueTask<IPAddress[]>([| syntheticIp |])
+            member _.ConnectTcpAsync(addr, port, _ct) =
+                dialedEndpoints.Add(addr, port)
+                let t = new InMemoryTransport(fakeResp, fun bytes -> capturedRequest.Write(bytes, 0, bytes.Length))
+                ValueTask<IByteTransport>(t) }
+
+    use client = new FetchClient(NoProxy, false, [], ValueSome (TimeSpan.FromSeconds 5.0), netCapability = cap)
+    match (client.SendAsync(Request.get (Uri "http://sandbox.example:8088/cap-test"), CancellationToken.None)).GetAwaiter().GetResult() with
+    | Ok resp ->
+        use resp = resp
+        let body = (Body.readTextAsync "cap" 1024L ValueNone resp.Body CancellationToken.None).GetAwaiter().GetResult()
+        let reqText = Encoding.ASCII.GetString(capturedRequest.ToArray())
+        check "INetCapability intercepted DNS & TCP with zero socket" (
+            body = Ok "from-in-memory"
+            && resolvedHosts.Contains("sandbox.example")
+            && dialedEndpoints.Contains((syntheticIp, 8088))
+            && reqText.StartsWith("GET /cap-test HTTP/1.1\r\n"))
+    | Error e -> check $"INetCapability GET: {e}" false
+
+    match (client.SendAsync(Request.get (Uri "http://nxdomain.invalid/x"), CancellationToken.None)).GetAwaiter().GetResult() with
+    | Error (DnsFailure("nxdomain.invalid", _)) -> check "INetCapability DNS failure maps to DnsFailure" true
+    | other -> check $"INetCapability DNS failure expected DnsFailure, got {other}" false
+
+    // WebSocket over custom in-memory INetCapability.
+    let mutable wsKey = ""
+    let wsSent = new MemoryStream()
+    let wsAcceptFor (k: string) = SHA1.HashData(ascii (k + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")) |> Convert.ToBase64String
+    let mutable wsRespBuf : byte[] = Array.empty
+    let mutable wsRespPos = 0
+    let wsCap =
+        { new INetCapability with
+            member _.ResolveHostAsync(_host, _ct) = ValueTask<IPAddress[]>([| syntheticIp |])
+            member _.ConnectTcpAsync(_addr, _port, _ct) =
+                let t =
+                    { new IByteTransport with
+                        member _.FillAsync(dest, _ct) =
+                            if wsRespBuf.Length = 0 && wsSent.Length > 0 then
+                                let reqStr = Encoding.ASCII.GetString(wsSent.ToArray())
+                                for line in reqStr.Split("\r\n") do
+                                    if line.StartsWith("sec-websocket-key:", StringComparison.OrdinalIgnoreCase) then
+                                        wsKey <- line.Substring(line.IndexOf(':') + 1).Trim()
+                                let accept = wsAcceptFor wsKey
+                                let upgrade = ascii $"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                                use frameBuf = new SlabBuffer(64)
+                                WebSocketCore.encodeFrame 0x01uy true ReadOnlySpan<byte>.Empty (ReadOnlySpan<byte>(utf8 "mem-ws")) frameBuf
+                                wsRespBuf <- Array.append upgrade (frameBuf.ReadableSpan.ToArray())
+                            if wsRespPos >= wsRespBuf.Length then ValueTask<int>(0)
+                            else
+                                let take = min 9 (wsRespBuf.Length - wsRespPos)
+                                let dst = dest.GetWritableSpan(take)
+                                ReadOnlySpan<byte>(wsRespBuf, wsRespPos, take).CopyTo(dst)
+                                (dest :> IBufferWriter<byte>).Advance(take)
+                                wsRespPos <- wsRespPos + take
+                                ValueTask<int>(take)
+                        member _.WriteAsync(data, _ct) =
+                            let arr = data.ToArray()
+                            wsSent.Write(arr, 0, arr.Length)
+                            ValueTask.CompletedTask
+                        member _.WriteSegmentsAsync(first, rest, _ct) =
+                            if not first.IsEmpty then
+                                let a = first.ToArray()
+                                wsSent.Write(a, 0, a.Length)
+                            for s in rest do
+                                if not s.IsEmpty then
+                                    let a = s.ToArray()
+                                    wsSent.Write(a, 0, a.Length)
+                            ValueTask.CompletedTask
+                        member _.IsConnected = true
+                        member _.NegotiatedAlpn = None
+                        member _.CloseAsync(_ct) = ValueTask.CompletedTask
+                        member _.Abort() = ()
+                        member _.Dispose() = () }
+                ValueTask<IByteTransport>(t) }
+
+    let wsOpts : WsConnectOptions =
+        { Url = Uri "ws://virtual.local:9001/sock"
+          Subprotocols = []
+          Headers = []
+          Timeout = ValueSome (TimeSpan.FromSeconds 5.0) }
+    match (WsClient.ConnectAsync(TlsClientContext([ "http/1.1" ]), NoProxy, wsOpts, wsCap, CancellationToken.None)).GetAwaiter().GetResult() with
+    | Ok ws ->
+        use ws = ws
+        match (ws.ReceiveFrameAsync(CancellationToken.None)).AsTask().GetAwaiter().GetResult() with
+        | Ok (Data(Text, mem, true)) -> check "WsClient over in-memory INetCapability" (Encoding.UTF8.GetString(mem.Span) = "mem-ws")
+        | other -> check $"WsClient in-memory frame: {other}" false
+    | Error err -> check $"WsClient in-memory connect: {err}" false
+
+let private testSansIoCores () =
+    printfn "== Sans-I/O Http1Core & WebSocketCore round-trips =="
+    // Chunked encode -> 1-byte incremental decode via Http1Core.ChunkedDecoder.
+    use chunkWire = new SlabBuffer(256)
+    Http1Core.writeChunkFrame (ReadOnlySpan<byte>(utf8 "hello ")) chunkWire
+    Http1Core.writeChunkFrame (ReadOnlySpan<byte>(utf8 "sans-io!")) chunkWire
+    Http1Core.writeFinalChunk chunkWire
+    let wireBytes = chunkWire.ReadableSpan.ToArray()
+    let dec = ChunkedDecoder()
+    use feed = new SlabBuffer(256)
+    let decoded = new MemoryStream()
+    let mutable stepErr : string option = None
+    let mutable finished = false
+    let mutable idx = 0
+    while not finished && stepErr.IsNone do
+        if idx < wireBytes.Length then
+            feed.WriteByte(wireBytes.[idx])
+            idx <- idx + 1
+        match dec.Step(feed.ReadableSpan) with
+        | ChunkData(off, len, consumed) ->
+            decoded.Write(feed.ReadableSpan.Slice(off, len))
+            feed.Consume(consumed)
+        | NeedMoreBytes consumed ->
+            if consumed > 0 then feed.Consume(consumed)
+            if idx >= wireBytes.Length then stepErr <- Some "unexpected EOF"
+        | EndOfBody consumed ->
+            if consumed > 0 then feed.Consume(consumed)
+            finished <- true
+        | ChunkError msg ->
+            stepErr <- Some msg
+    check "Http1Core chunked 1-byte round-trip" (stepErr.IsNone && Encoding.UTF8.GetString(decoded.ToArray()) = "hello sans-io!")
+
+    // Http1Core request serialization & redirect helpers.
+    use reqBuf = new SlabBuffer(512)
+    let hdrs = ResizeArray<string * string>([ "X-Custom", "1" ])
+    match Http1Core.serializeRequestHead Post "/submit" "example.com" hdrs (Utf8Text("hi", ValueNone)) true reqBuf with
+    | Ok [] ->
+        let s = Encoding.ASCII.GetString(reqBuf.ReadableSpan)
+        check "Http1Core serializeRequestHead POST UTF-8" (
+            s.StartsWith("POST /submit HTTP/1.1\r\n")
+            && s.Contains("content-length: 2\r\n")
+            && s.Contains("accept-encoding: gzip, deflate, br\r\n")
+            && s.EndsWith("\r\n\r\nhi"))
+    | other -> check $"Http1Core serializeRequestHead: {other}" false
+
+    // HTTPS -> HTTP downgrade blocked by Http1Core.tryRedirectTarget.
+    use redirBuf = new SlabBuffer(256)
+    redirBuf.WriteBytes(ReadOnlySpan<byte>(ascii "HTTP/1.1 302 Found\r\nLocation: http://insecure.example/x\r\n\r\n"))
+    match HttpParser.tryParseResponseHead redirBuf 4096 64 with
+    | Complete(st, _, _, h, _) ->
+        use h = h
+        check "Http1Core blocks HTTPS->HTTP downgrade" (Http1Core.tryRedirectTarget (Uri "https://secure.example/a") st h false = None)
+        check "Http1Core allows downgrade when opted in" (Http1Core.tryRedirectTarget (Uri "https://secure.example/a") st h true = Some (Uri "http://insecure.example/x"))
+    | _ -> check "parse redirect fixture" false
+
+    // WebSocketCore encode/decode masked & unmasked frames (short + medium 126-len).
+    let maskKey = [| 0x37uy; 0xFAuy; 0x21uy; 0x3Duy |]
+    let medPayload = Array.init 300 (fun i -> byte (i &&& 0xFF))
+    use wsBuf = new SlabBuffer(1024)
+    WebSocketCore.encodeFrame 0x02uy true (ReadOnlySpan<byte>(maskKey)) (ReadOnlySpan<byte>(medPayload)) wsBuf
+    match WebSocketCore.tryPeekFrameHeader wsBuf.ReadableSpan false with
+    | HeaderOk hdr ->
+        let unmasked = wsBuf.ReadableSpan.Slice(hdr.HeaderLength, int hdr.PayloadLength).ToArray()
+        let keySlice = wsBuf.ReadableSpan.Slice(hdr.MaskKeyOffset, 4)
+        WebSocketCore.maskInPlace (Span<byte>(unmasked)) keySlice
+        check "WebSocketCore masked 300-byte frame round-trip" (
+            hdr.Fin && hdr.Opcode = 0x02uy && hdr.Masked && hdr.PayloadLength = 300UL && unmasked = medPayload)
+    | other -> check $"WebSocketCore peek masked: {other}" false
+    check "WebSocketCore rejects masked frame when expectUnmasked=true" (
+        match WebSocketCore.tryPeekFrameHeader wsBuf.ReadableSpan true with HeaderError _ -> true | _ -> false)
+
+    // Close payload round-trip + validation.
+    let closeWire = WebSocketCore.buildClosePayload 1000us "goodbye 🌍"
+    check "WebSocketCore close payload round-trip" (WebSocketCore.parseClosePayload (ReadOnlySpan<byte>(closeWire)) = Ok (1000us, "goodbye 🌍"))
+    check "WebSocketCore empty close -> 1005" (WebSocketCore.parseClosePayload ReadOnlySpan<byte>.Empty = Ok (1005us, ""))
+    check "WebSocketCore rejects 1-byte close" (match WebSocketCore.parseClosePayload (ReadOnlySpan<byte>([| 0x03uy |])) with Error _ -> true | _ -> false)
+    check "WebSocketCore rejects invalid UTF-8 close reason" (match WebSocketCore.parseClosePayload (ReadOnlySpan<byte>([| 0x03uy; 0xE8uy; 0xFFuy |])) with Error _ -> true | _ -> false)
+
+    // Upgrade request/response validation.
+    use upReq = new SlabBuffer(512)
+    let protos = WebSocketCore.writeUpgradeRequest "/chat" "example.com" "dGhlIHNhbXBsZSBub25jZQ==" [ " chat "; "" ] [] upReq
+    let expectedAccept = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    use upResp = new SlabBuffer(512)
+    upResp.WriteBytes(ReadOnlySpan<byte>(ascii $"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {expectedAccept}\r\nSec-WebSocket-Protocol: chat\r\n\r\n"))
+    match protos, HttpParser.tryParseResponseHead upResp 4096 64 with
+    | Ok requested, Complete(st, reason, _, h, _) ->
+        use h = h
+        check "WebSocketCore upgrade request & response validation" (
+            requested = [ "chat" ]
+            && WebSocketCore.validateUpgradeResponse st reason h expectedAccept requested = Ok (Some "chat"))
+    | _ -> check "WebSocketCore upgrade validation setup" false
+
 [<EntryPoint>]
 let main _ =
     testHeadersAndSmuggling ()
     testEncoding ()
     testDecompress ()
+    testNetCapabilityInterception ()
+    testSansIoCores ()
     testHttpLoopbackAndChunked ()
     testProxiesAndDowngrade ()
     testTlsPipelineAndWs ()

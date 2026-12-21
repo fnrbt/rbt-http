@@ -3,9 +3,9 @@ namespace Rbt.Http
 open System
 open System.Buffers
 open System.IO
-open System.IO.Compression
 open System.Threading
 open System.Threading.Tasks
+open Rbt.Stdlib.Compression
 
 /// Pull-based, zero-copy response body reader.
 /// Each ReadAsync yields a non-owning ReadOnlyMemory<byte> slice valid until
@@ -15,182 +15,117 @@ type IBodyReader =
     abstract DeclaredLength: int64 voption
     abstract ReadAsync: CancellationToken -> ValueTask<ReadOnlyMemory<byte>>
 
-/// Pure Span-native Brotli streaming decompressor backed by pooled output slab.
-type internal BrotliBodyReader(inner: IBodyReader) =
-    let mutable decoder = new BrotliDecoder()
-    let mutable outBuf = ArrayPool<byte>.Shared.Rent(32768)
-    let mutable pendingInput = ReadOnlyMemory<byte>.Empty
-    let mutable inputEof = false
-    let mutable finished = false
-    let mutable disposed = false
-
-    let decompressOnce () =
-        let mutable consumed = 0
-        let mutable written = 0
-        let status =
-            decoder.Decompress(pendingInput.Span, Span<byte>(outBuf), &consumed, &written)
-        if consumed > 0 then
-            pendingInput <- pendingInput.Slice(consumed)
-        struct (status, written)
-
-    interface IBodyReader with
-        member _.DeclaredLength = ValueNone
-
-        member _.ReadAsync(ct) =
-            ValueTask<ReadOnlyMemory<byte>>(task {
-                if disposed || finished then return ReadOnlyMemory<byte>.Empty
-                else
-                    let mutable result = ReadOnlyMemory<byte>.Empty
-                    let mutable keepGoing = true
-                    while keepGoing do
-                        ct.ThrowIfCancellationRequested()
-                        if not pendingInput.IsEmpty || inputEof then
-                            let struct (status, written) = decompressOnce ()
-                            match status with
-                            | OperationStatus.Done ->
-                                finished <- true
-                                keepGoing <- false
-                                if written > 0 then
-                                    result <- ReadOnlyMemory<byte>(outBuf, 0, written)
-                            | OperationStatus.DestinationTooSmall ->
-                                if written > 0 then
-                                    result <- ReadOnlyMemory<byte>(outBuf, 0, written)
-                                    keepGoing <- false
-                                else
-                                    raise (InvalidDataException("Brotli output buffer could not make progress"))
-                            | OperationStatus.NeedMoreData ->
-                                if written > 0 then
-                                    result <- ReadOnlyMemory<byte>(outBuf, 0, written)
-                                    keepGoing <- false
-                                elif inputEof then
-                                    raise (InvalidDataException("Truncated Brotli response stream"))
-                                else
-                                    let! chunk = inner.ReadAsync(ct).ConfigureAwait(false)
-                                    if chunk.IsEmpty then
-                                        inputEof <- true
-                                    else
-                                        pendingInput <- chunk
-                            | _ ->
-                                raise (InvalidDataException("Malformed Brotli response stream"))
-                        else
-                            let! chunk = inner.ReadAsync(ct).ConfigureAwait(false)
-                            if chunk.IsEmpty then
-                                inputEof <- true
-                            else
-                                pendingInput <- chunk
-                    return result
-            })
-
-        member _.Dispose() =
-            if not disposed then
-                disposed <- true
-                decoder.Dispose()
-                let old = outBuf
-                outBuf <- Array.empty<byte>
-                if old.Length > 0 then
-                    ArrayPool<byte>.Shared.Return(old)
-                inner.Dispose()
-
-/// Minimal zero-copy Stream adapter over IBodyReader for GZipStream / ZLibStream / DeflateStream.
-type private BodyReaderInputStream(inner: IBodyReader) =
-    inherit Stream()
-    let mutable pushedBack = ReadOnlyMemory<byte>.Empty
-    let mutable current = ReadOnlyMemory<byte>.Empty
-    let mutable eof = false
-
-    member _.PushBack(prefix: ReadOnlyMemory<byte>) =
-        pushedBack <- prefix
-
-    override _.CanRead = true
-    override _.CanSeek = false
-    override _.CanWrite = false
-    override _.Length = raise (NotSupportedException())
-    override _.Position
-        with get () = raise (NotSupportedException())
-        and set _ = raise (NotSupportedException())
-    override _.Flush() = ()
-    override _.Seek(_, _) = raise (NotSupportedException())
-    override _.SetLength _ = raise (NotSupportedException())
-    override _.Write(_, _, _) = raise (NotSupportedException())
-
-    override this.Read(buffer, offset, count) =
-        this.ReadAsync(Memory<byte>(buffer, offset, count), CancellationToken.None).AsTask().GetAwaiter().GetResult()
-
-    override _.ReadAsync(buffer: Memory<byte>, ct) =
-        ValueTask<int>(task {
-            if buffer.IsEmpty then return 0
-            elif not pushedBack.IsEmpty then
-                let n = min buffer.Length pushedBack.Length
-                pushedBack.Span.Slice(0, n).CopyTo(buffer.Span)
-                pushedBack <- pushedBack.Slice(n)
-                return n
-            elif eof then return 0
-            else
-                if current.IsEmpty then
-                    let! next = inner.ReadAsync(ct).ConfigureAwait(false)
-                    if next.IsEmpty then
-                        eof <- true
-                        return 0
-                    else
-                        current <- next
-                        let n = min buffer.Length current.Length
-                        current.Span.Slice(0, n).CopyTo(buffer.Span)
-                        current <- current.Slice(n)
-                        return n
-                else
-                    let n = min buffer.Length current.Length
-                    current.Span.Slice(0, n).CopyTo(buffer.Span)
-                    current <- current.Slice(n)
-                    return n
-        })
-
-    override this.ReadAsync(buffer, offset, count, ct) =
-        this.ReadAsync(Memory<byte>(buffer, offset, count), ct).AsTask()
-
-type internal InflateMode =
+type internal DecompressMode =
+    | Brotli
     | Gzip
     | DeflateAuto
 
-/// Streaming gzip / zlib-deflate / raw-deflate decompressor backed by a single pooled output slab.
-type internal InflateBodyReader(inner: IBodyReader, mode: InflateMode) =
-    let inputStream = new BodyReaderInputStream(inner)
-    let mutable codecStream : Stream = null
-    let mutable outBuf = ArrayPool<byte>.Shared.Rent(32768)
+type private ActiveDecoder =
+    | DecNone
+    | DecBrotli of BrotliDecoder
+    | DecGzip of GzipDecoder
+    | DecZlib of ZlibDecoder
+    | DecDeflate of DeflateDecoder
+
+/// True zero-copy streaming decompressor backed by Rbt.Stdlib.Compression stateful
+/// ReadOnlySpan<byte>/Span<byte> decoders and a single pooled output slab.
+/// Zero intermediate Stream adapters and zero System.IO.Compression dependencies.
+type internal StreamingDecompressReader(inner: IBodyReader, mode: DecompressMode, maxOutputBytes: int64) =
+    let outSlabSize = 32768
+    let memberCap =
+        if maxOutputBytes <= 0L then 1
+        elif maxOutputBytes >= int64 Int32.MaxValue then Int32.MaxValue
+        else int maxOutputBytes
+
+    let mutable decoder =
+        match mode with
+        | Brotli -> DecBrotli (BrotliDecoder(memberCap))
+        | Gzip -> DecGzip (GzipDecoder(memberCap))
+        | DeflateAuto -> DecNone
+
+    let mutable outBuf = ArrayPool<byte>.Shared.Rent(outSlabSize)
+    let mutable pendingInput = ReadOnlyMemory<byte>.Empty
+    let probe = Array.zeroCreate<byte> 2
+    let mutable probeLen = 0
+    let mutable seenAnyInput = false
+    let mutable inputEof = false
+    let mutable awaitingNextMember = false
     let mutable finished = false
     let mutable disposed = false
+    let mutable globalOutput = 0L
 
-    let ensureCodecAsync (ct: CancellationToken) : Task<bool> =
+    let codecLabel () =
+        match decoder with
+        | DecBrotli _ -> "Brotli"
+        | DecGzip _ -> "gzip"
+        | DecZlib _ -> "zlib"
+        | DecDeflate _ -> "deflate"
+        | DecNone -> "deflate"
+
+    let isZlibHeader (b0: byte) (b1: byte) =
+        (b0 &&& 0x0Fuy) = 8uy
+        && (b0 >>> 4) <= 7uy
+        && (((int b0 <<< 8) ||| int b1) % 31 = 0)
+
+    let decoderLastError () =
+        match decoder with
+        | DecBrotli d -> d.LastError
+        | DecGzip d -> d.LastError
+        | DecZlib d -> d.LastError
+        | DecDeflate d -> d.LastError
+        | DecNone -> ""
+
+    let resetGzip () =
+        match decoder with
+        | DecGzip d -> d.Reset()
+        | _ -> ()
+
+    let callDecompress (input: ReadOnlySpan<byte>) (output: Span<byte>) : struct (DecodeStatus * int * int) =
+        match decoder with
+        | DecBrotli d -> d.Decompress(input, output)
+        | DecGzip d -> d.Decompress(input, output)
+        | DecZlib d -> d.Decompress(input, output)
+        | DecDeflate d -> d.Decompress(input, output)
+        | DecNone -> struct (DecodeStatus.InvalidData, 0, 0)
+
+    let ensureOutputBudget (written: int) =
+        if written > 0 then
+            let nextTotal = globalOutput + int64 written
+            if nextTotal > maxOutputBytes then
+                raise (InvalidDataException($"Decompressed {codecLabel ()} response exceeds output budget of {maxOutputBytes} bytes"))
+            globalOutput <- nextTotal
+
+    let decompressOnce () : struct (DecodeStatus * int * int) =
+        let remaining = maxOutputBytes - globalOutput
+        if remaining < 0L then
+            raise (InvalidDataException($"Decompressed {codecLabel ()} response exceeds output budget of {maxOutputBytes} bytes"))
+        let outCap =
+            if remaining >= int64 outBuf.Length then outBuf.Length
+            else int (min (int64 outBuf.Length) (remaining + 1L))
+        let dst = Span<byte>(outBuf, 0, max 1 outCap)
+        if probeLen > 0 then
+            let struct (status, consumed, written) = callDecompress (ReadOnlySpan<byte>(probe, 0, probeLen)) dst
+            if consumed > 0 then
+                if consumed >= probeLen then
+                    probeLen <- 0
+                else
+                    probe.[0] <- probe.[consumed]
+                    probeLen <- probeLen - consumed
+            struct (status, consumed, written)
+        else
+            let struct (status, consumed, written) = callDecompress pendingInput.Span dst
+            if consumed > 0 then
+                pendingInput <- pendingInput.Slice(consumed)
+            struct (status, consumed, written)
+
+    let fetchMoreAsync (ct: CancellationToken) : Task =
         task {
-            if not (isNull codecStream) then return true
+            let! chunk = inner.ReadAsync(ct).ConfigureAwait(false)
+            if chunk.IsEmpty then
+                inputEof <- true
             else
-                match mode with
-                | Gzip ->
-                    codecStream <- new GZipStream(inputStream, CompressionMode.Decompress, leaveOpen = true)
-                    return true
-                | DeflateAuto ->
-                    // Peek up to 2 bytes to detect RFC 1950 zlib header vs raw RFC 1951 deflate.
-                    let probe = Array.zeroCreate<byte> 2
-                    let mutable got = 0
-                    let mutable eof = false
-                    while got < 2 && not eof do
-                        let! n = inputStream.ReadAsync(Memory<byte>(probe, got, 2 - got), ct).ConfigureAwait(false)
-                        if n = 0 then eof <- true
-                        else got <- got + n
-                    if got = 0 then
-                        finished <- true
-                        return false
-                    else
-                        inputStream.PushBack(ReadOnlyMemory<byte>(probe, 0, got))
-                        let isZlib =
-                            got = 2
-                            && (probe.[0] &&& 0x0Fuy) = 8uy
-                            && (probe.[0] >>> 4) <= 7uy
-                            && (((int probe.[0] <<< 8) ||| int probe.[1]) % 31 = 0)
-                        if isZlib then
-                            codecStream <- new ZLibStream(inputStream, CompressionMode.Decompress, leaveOpen = true)
-                        else
-                            codecStream <- new DeflateStream(inputStream, CompressionMode.Decompress, leaveOpen = true)
-                        return true
+                seenAnyInput <- true
+                pendingInput <- chunk
         }
 
     interface IBodyReader with
@@ -198,26 +133,112 @@ type internal InflateBodyReader(inner: IBodyReader, mode: InflateMode) =
 
         member _.ReadAsync(ct) =
             ValueTask<ReadOnlyMemory<byte>>(task {
-                if disposed || finished then return ReadOnlyMemory<byte>.Empty
+                if disposed || finished then
+                    return ReadOnlyMemory<byte>.Empty
                 else
-                    let! ready = ensureCodecAsync ct
-                    if not ready then return ReadOnlyMemory<byte>.Empty
-                    else
-                        let! read = codecStream.ReadAsync(Memory<byte>(outBuf), ct).ConfigureAwait(false)
-                        if read <= 0 then
-                            finished <- true
-                            return ReadOnlyMemory<byte>.Empty
+                    let mutable result = ReadOnlyMemory<byte>.Empty
+                    let mutable keepGoing = true
+                    while keepGoing do
+                        ct.ThrowIfCancellationRequested()
+
+                        // Handle lazy RFC 1950 zlib vs RFC 1951 raw deflate detection without copying normal chunks.
+                        if (match decoder with DecNone -> true | _ -> false) then
+                            if probeLen = 0 then
+                                if pendingInput.Length >= 2 then
+                                    let sp = pendingInput.Span
+                                    decoder <-
+                                        if isZlibHeader sp.[0] sp.[1] then DecZlib (ZlibDecoder(memberCap))
+                                        else DecDeflate (DeflateDecoder(memberCap))
+                                elif pendingInput.Length = 1 then
+                                    probe.[0] <- pendingInput.Span.[0]
+                                    probeLen <- 1
+                                    pendingInput <- ReadOnlyMemory<byte>.Empty
+                                elif inputEof then
+                                    finished <- true
+                                    keepGoing <- false
+                                else
+                                    do! fetchMoreAsync ct
+                            else
+                                // probeLen = 1: inspect second byte if available.
+                                if not pendingInput.IsEmpty then
+                                    decoder <-
+                                        if isZlibHeader probe.[0] pendingInput.Span.[0] then DecZlib (ZlibDecoder(memberCap))
+                                        else DecDeflate (DeflateDecoder(memberCap))
+                                elif inputEof then
+                                    decoder <- DecDeflate (DeflateDecoder(memberCap))
+                                else
+                                    do! fetchMoreAsync ct
+
+                        // Handle clean EOF or next member transition for multi-member gzip streams.
+                        elif awaitingNextMember then
+                            if not pendingInput.IsEmpty then
+                                resetGzip ()
+                                awaitingNextMember <- false
+                            elif inputEof then
+                                finished <- true
+                                keepGoing <- false
+                            else
+                                do! fetchMoreAsync ct
+                                if not pendingInput.IsEmpty then
+                                    resetGzip ()
+                                    awaitingNextMember <- false
+                                elif inputEof then
+                                    finished <- true
+                                    keepGoing <- false
+
+                        // Normal decode step.
+                        elif probeLen > 0 || not pendingInput.IsEmpty || inputEof then
+                            if not seenAnyInput && inputEof && mode = Gzip then
+                                finished <- true
+                                keepGoing <- false
+                            else
+                                let struct (status, consumed, written) = decompressOnce ()
+                                match status with
+                                | DecodeStatus.Done ->
+                                    ensureOutputBudget written
+                                    if mode = Gzip then
+                                        awaitingNextMember <- true
+                                        if written > 0 then
+                                            result <- ReadOnlyMemory<byte>(outBuf, 0, written)
+                                            keepGoing <- false
+                                    else
+                                        finished <- true
+                                        keepGoing <- false
+                                        if written > 0 then
+                                            result <- ReadOnlyMemory<byte>(outBuf, 0, written)
+                                | DecodeStatus.DestinationTooSmall ->
+                                    ensureOutputBudget written
+                                    if written > 0 then
+                                        result <- ReadOnlyMemory<byte>(outBuf, 0, written)
+                                        keepGoing <- false
+                                    elif consumed = 0 then
+                                        raise (InvalidDataException($"{codecLabel ()} output buffer could not make progress"))
+                                | DecodeStatus.NeedMoreData ->
+                                    ensureOutputBudget written
+                                    if written > 0 then
+                                        result <- ReadOnlyMemory<byte>(outBuf, 0, written)
+                                        keepGoing <- false
+                                    elif consumed > 0 && (probeLen > 0 || not pendingInput.IsEmpty) then
+                                        ()
+                                    elif inputEof then
+                                        raise (InvalidDataException($"Truncated {codecLabel ()} response stream"))
+                                    else
+                                        do! fetchMoreAsync ct
+                                | DecodeStatus.InvalidData ->
+                                    let detail = decoderLastError ()
+                                    if String.IsNullOrEmpty detail then
+                                        raise (InvalidDataException($"Malformed {codecLabel ()} response stream"))
+                                    else
+                                        raise (InvalidDataException($"Malformed {codecLabel ()} response stream: {detail}"))
                         else
-                            return ReadOnlyMemory<byte>(outBuf, 0, read)
+                            do! fetchMoreAsync ct
+                    return result
             })
 
         member _.Dispose() =
             if not disposed then
                 disposed <- true
-                if not (isNull codecStream) then
-                    try codecStream.Dispose() with _ -> ()
-                    codecStream <- null
-                try inputStream.Dispose() with _ -> ()
+                decoder <- DecNone
                 let old = outBuf
                 outBuf <- Array.empty<byte>
                 if old.Length > 0 then
@@ -225,8 +246,11 @@ type internal InflateBodyReader(inner: IBodyReader, mode: InflateMode) =
                 inner.Dispose()
 
 module internal Decompress =
-    /// Wrap `inner` according to Content-Encoding header (supports chained encodings).
-    let wrap (encodingHeader: ByteView voption) (inner: IBodyReader) : Result<IBodyReader, string> =
+    /// Default global decompressed output budget enforced per Content-Encoding layer (256 MiB).
+    let DefaultMaxOutputBytes = 256L * 1024L * 1024L
+
+    /// Wrap `inner` according to Content-Encoding header (supports chained encodings) with an explicit output budget.
+    let wrapWithLimit (maxOutputBytes: int64) (encodingHeader: ByteView voption) (inner: IBodyReader) : Result<IBodyReader, string> =
         match encodingHeader with
         | ValueNone -> Ok inner
         | ValueSome raw ->
@@ -251,11 +275,11 @@ module internal Decompress =
                 if tok.EqualsAsciiIgnoreCase("identity"B) then
                     ()
                 elif tok.EqualsAsciiIgnoreCase("br"B) then
-                    current <- new BrotliBodyReader(current) :> IBodyReader
+                    current <- new StreamingDecompressReader(current, Brotli, maxOutputBytes) :> IBodyReader
                 elif tok.EqualsAsciiIgnoreCase("gzip"B) || tok.EqualsAsciiIgnoreCase("x-gzip"B) then
-                    current <- new InflateBodyReader(current, Gzip) :> IBodyReader
+                    current <- new StreamingDecompressReader(current, Gzip, maxOutputBytes) :> IBodyReader
                 elif tok.EqualsAsciiIgnoreCase("deflate"B) then
-                    current <- new InflateBodyReader(current, DeflateAuto) :> IBodyReader
+                    current <- new StreamingDecompressReader(current, DeflateAuto, maxOutputBytes) :> IBodyReader
                 else
                     err <- Some $"Unsupported Content-Encoding: {tok.ToAsciiString()}"
                 i <- i - 1
@@ -264,3 +288,7 @@ module internal Decompress =
             | Some msg ->
                 current.Dispose()
                 Error msg
+
+    /// Wrap `inner` according to Content-Encoding header (supports chained encodings).
+    let wrap (encodingHeader: ByteView voption) (inner: IBodyReader) : Result<IBodyReader, string> =
+        wrapWithLimit DefaultMaxOutputBytes encodingHeader inner

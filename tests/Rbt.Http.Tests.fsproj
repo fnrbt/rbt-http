@@ -5,6 +5,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="Program.fs" />
+    <PackageReference Update="FSharp.Core" Version="10.1.402" />
     <ProjectReference Include="../src/Rbt.Http.fsproj" />
   </ItemGroup>
 </Project>

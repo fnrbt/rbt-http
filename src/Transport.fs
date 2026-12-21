@@ -21,7 +21,7 @@ type ProxyConfig =
     | Explicit of ProxyTarget
     | SystemEnvironment
 
-/// Unified byte transport over either a raw TCP Socket or Rbt.Tls TlsTransport.
+/// Unified byte transport over either a raw TCP Socket, Rbt.Tls TlsTransport, or custom capability stream.
 [<AllowNullLiteral>]
 type IByteTransport =
     inherit IDisposable
@@ -32,6 +32,21 @@ type IByteTransport =
     abstract NegotiatedAlpn: string option
     abstract CloseAsync: CancellationToken -> ValueTask
     abstract Abort: unit -> unit
+
+/// Interceptible network capability abstracting DNS resolution and TCP connection establishment.
+/// Supply a custom implementation to FetchClient / WsClient to intercept or sandbox all outbound
+/// DNS and socket traffic with zero ambient network calls.
+[<AllowNullLiteral>]
+type INetCapability =
+    /// Resolve a hostname to one or more IP addresses.
+    abstract ResolveHostAsync: host: string * ct: CancellationToken -> ValueTask<IPAddress[]>
+    /// Open a connected byte transport to the specified IP address and TCP port.
+    abstract ConnectTcpAsync: address: IPAddress * port: int * ct: CancellationToken -> ValueTask<IByteTransport>
+
+type internal DnsLookupException(host: string, detail: string, inner: exn) =
+    inherit IOException($"DNS lookup failed for {host}: {detail}", inner)
+    member _.Host = host
+    member _.Detail = detail
 
 type internal PlainSocketTransport(socket: Socket) =
     let mutable disposed = 0
@@ -47,6 +62,8 @@ type internal PlainSocketTransport(socket: Socket) =
                     raise (IOException("Socket closed during send"))
                 rem <- rem.Slice(sent)
         }
+
+    member internal _.Socket = socket
 
     interface IByteTransport with
         member _.FillAsync(dest, ct) =
@@ -87,6 +104,29 @@ type internal PlainSocketTransport(socket: Socket) =
 
         member this.Dispose() =
             (this :> IByteTransport).Abort()
+
+/// Default INetCapability backed by System.Net.Dns and System.Net.Sockets.Socket.
+type DotNetNetCapability() =
+    static let defaultInstance : INetCapability = new DotNetNetCapability() :> INetCapability
+
+    static member Default : INetCapability = defaultInstance
+
+    interface INetCapability with
+        member _.ResolveHostAsync(host, ct) =
+            match IPAddress.TryParse(host) with
+            | true, ip -> ValueTask<IPAddress[]>([| ip |])
+            | _ -> ValueTask<IPAddress[]>(Dns.GetHostAddressesAsync(host, ct))
+
+        member _.ConnectTcpAsync(address, port, ct) =
+            ValueTask<IByteTransport>(task {
+                let socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp, NoDelay = true)
+                try
+                    do! socket.ConnectAsync(address, port, ct).ConfigureAwait(false)
+                    return (new PlainSocketTransport(socket) :> IByteTransport)
+                with ex ->
+                    try socket.Dispose() with _ -> ()
+                    return raise ex
+            })
 
 type internal TlsByteTransport(tls: TlsTransport) =
     interface IByteTransport with
@@ -169,36 +209,29 @@ module internal TransportConnector =
             | _ -> host
         $"{h}:{port}"
 
-    let private receiveExactAsync (socket: Socket) (buf: byte[]) (offset: int) (count: int) (ct: CancellationToken) : Task =
+    let private ensureBytesAsync (transport: IByteTransport) (buf: SlabBuffer) (needed: int) (ct: CancellationToken) : Task =
         task {
-            let mutable doneBytes = 0
-            while doneBytes < count do
-                let! n = socket.ReceiveAsync(Memory<byte>(buf, offset + doneBytes, count - doneBytes), SocketFlags.None, ct).ConfigureAwait(false)
+            while buf.ReadableLength < needed do
+                let! n = transport.FillAsync(buf, ct).ConfigureAwait(false)
                 if n <= 0 then
                     raise (IOException("Unexpected EOF during SOCKS5 handshake"))
-                doneBytes <- doneBytes + n
         }
 
-    let private sendAllSocketAsync (socket: Socket) (data: ReadOnlyMemory<byte>) (ct: CancellationToken) : Task =
+    let internal socks5ConnectTransportAsync (transport: IByteTransport) (destHost: string) (destPort: int) (ct: CancellationToken) : Task =
         task {
-            let mutable rem = data
-            while not rem.IsEmpty do
-                let! n = socket.SendAsync(rem, SocketFlags.None, ct).ConfigureAwait(false)
-                if n <= 0 then
-                    raise (IOException("Unexpected EOF during proxy handshake"))
-                rem <- rem.Slice(n)
-        }
-
-    let private socks5ConnectAsync (socket: Socket) (destHost: string) (destPort: int) (ct: CancellationToken) : Task =
-        task {
+            use readBuf = new SlabBuffer(512)
             let buf = Array.zeroCreate<byte> 262
             buf.[0] <- 5uy
             buf.[1] <- 1uy
             buf.[2] <- 0uy // unauthenticated only
-            do! sendAllSocketAsync socket (ReadOnlyMemory<byte>(buf, 0, 3)) ct
-            do! receiveExactAsync socket buf 0 2 ct
-            if buf.[0] <> 5uy || buf.[1] <> 0uy then
+            do! transport.WriteAsync(ReadOnlyMemory<byte>(buf, 0, 3), ct).ConfigureAwait(false)
+            do! ensureBytesAsync transport readBuf 2 ct
+            let g0, g1 =
+                let greet = readBuf.ReadableSpan
+                greet.[0], greet.[1]
+            if g0 <> 5uy || g1 <> 0uy then
                 raise (IOException("SOCKS5 proxy rejected unauthenticated access"))
+            readBuf.Consume(2)
 
             buf.[1] <- 1uy // CONNECT
             let portOffset =
@@ -216,22 +249,32 @@ module internal TransportConnector =
                     5 + Encoding.ASCII.GetBytes(destHost, 0, destHost.Length, buf, 5)
             buf.[portOffset] <- byte (destPort >>> 8)
             buf.[portOffset + 1] <- byte destPort
-            do! sendAllSocketAsync socket (ReadOnlyMemory<byte>(buf, 0, portOffset + 2)) ct
-            do! receiveExactAsync socket buf 0 4 ct
-            if buf.[0] <> 5uy || buf.[1] <> 0uy || buf.[2] <> 0uy then
-                raise (IOException($"SOCKS5 proxy rejected CONNECT (reply {buf.[1]})"))
-            if buf.[3] = 3uy then
-                do! receiveExactAsync socket buf 4 1 ct
-            let addrLen =
-                match buf.[3] with
-                | 1uy -> 4
-                | 3uy -> int buf.[4]
-                | 4uy -> 16
+            do! transport.WriteAsync(ReadOnlyMemory<byte>(buf, 0, portOffset + 2), ct).ConfigureAwait(false)
+            do! ensureBytesAsync transport readBuf 4 ct
+            let r0, r1, r2, atyp =
+                let s = readBuf.ReadableSpan
+                s.[0], s.[1], s.[2], s.[3]
+            if r0 <> 5uy || r1 <> 0uy || r2 <> 0uy then
+                raise (IOException($"SOCKS5 proxy rejected CONNECT (reply {r1})"))
+            let headerConsumed, addrLen =
+                match atyp with
+                | 1uy -> 4, 4
+                | 4uy -> 4, 16
+                | 3uy -> -1, -1
                 | _ -> raise (IOException("Invalid SOCKS5 reply address type"))
-            do! receiveExactAsync socket buf 0 (addrLen + 2) ct
+            if headerConsumed < 0 then
+                do! ensureBytesAsync transport readBuf 5 ct
+                let domainLen = int readBuf.ReadableSpan.[4]
+                let totalReply = 5 + domainLen + 2
+                do! ensureBytesAsync transport readBuf totalReply ct
+                readBuf.Consume(totalReply)
+            else
+                let totalReply = headerConsumed + addrLen + 2
+                do! ensureBytesAsync transport readBuf totalReply ct
+                readBuf.Consume(totalReply)
         }
 
-    let internal httpConnectTunnelAsync (socket: Socket) (destHost: string) (destPort: int) (ct: CancellationToken) : Task<byte[]> =
+    let internal httpConnectTunnelTransportAsync (transport: IByteTransport) (destHost: string) (destPort: int) (ct: CancellationToken) : Task<byte[]> =
         task {
             use reqBuf = new SlabBuffer(256)
             let authority = formatHostForHeader destHost destPort
@@ -242,7 +285,7 @@ module internal TransportConnector =
             | Error msg -> raise (IOException(msg))
             | Ok () -> ()
             HeaderWriter.writeEndOfHeaders reqBuf
-            do! sendAllSocketAsync socket reqBuf.ReadableMemory ct
+            do! transport.WriteAsync(reqBuf.ReadableMemory, ct).ConfigureAwait(false)
 
             use respBuf = new SlabBuffer(4096)
             let mutable finished = false
@@ -259,46 +302,93 @@ module internal TransportConnector =
                 | Malformed msg ->
                     raise (IOException($"Malformed HTTP proxy CONNECT response: {msg}"))
                 | NeedMore ->
-                    let mem = respBuf.GetWritableMemory(2048)
-                    let! n = socket.ReceiveAsync(mem, SocketFlags.None, ct).ConfigureAwait(false)
+                    let! n = transport.FillAsync(respBuf, ct).ConfigureAwait(false)
                     if n <= 0 then
                         raise (IOException("HTTP proxy closed connection during CONNECT"))
-                    (respBuf :> IBufferWriter<byte>).Advance(n)
             return preRead
         }
 
-    /// Connect to (host, port) through `proxy`, optionally wrapping with Rbt.Tls.
+    let internal httpConnectTunnelAsync (socket: Socket) (destHost: string) (destPort: int) (ct: CancellationToken) : Task<byte[]> =
+        let transport = new PlainSocketTransport(socket) :> IByteTransport
+        httpConnectTunnelTransportAsync transport destHost destPort ct
+
+    let private dialEndpointAsync (netCap: INetCapability) (host: string) (port: int) (ct: CancellationToken) : Task<IByteTransport> =
+        task {
+            let! addrs =
+                task {
+                    try
+                        return! netCap.ResolveHostAsync(host, ct).ConfigureAwait(false)
+                    with
+                    | :? OperationCanceledException as cex -> return raise cex
+                    | ex -> return raise (DnsLookupException(host, ex.Message, ex))
+                }
+            if isNull addrs || addrs.Length = 0 then
+                raise (DnsLookupException(host, "DNS lookup returned no addresses", null))
+                return Unchecked.defaultof<IByteTransport>
+            else
+                let mutable connected : IByteTransport = null
+                let mutable lastEx : exn = null
+                let mutable i = 0
+                while isNull connected && i < addrs.Length do
+                    ct.ThrowIfCancellationRequested()
+                    try
+                        let! t = netCap.ConnectTcpAsync(addrs.[i], port, ct).ConfigureAwait(false)
+                        connected <- t
+                    with
+                    | :? OperationCanceledException as cex -> raise cex
+                    | ex -> lastEx <- ex
+                    i <- i + 1
+                if not (isNull connected) then
+                    return connected
+                elif not (isNull lastEx) then
+                    raise lastEx
+                    return Unchecked.defaultof<IByteTransport>
+                else
+                    raise (IOException($"Failed to connect to {host}:{port}"))
+                    return Unchecked.defaultof<IByteTransport>
+        }
+
+    let private upgradeTlsIfNeeded (tlsCtx: TlsClientContext) (isTls: bool) (host: string) (port: int) (rawTransport: IByteTransport) (preRead: byte[]) (ct: CancellationToken) : Task<IByteTransport> =
+        task {
+            if not isTls then
+                return rawTransport
+            else
+                match rawTransport with
+                | :? PlainSocketTransport as pst ->
+                    let! tls = tlsCtx.ConnectAsync(host, port, pst.Socket, ReadOnlyMemory<byte>(preRead), ct).ConfigureAwait(false)
+                    return (new TlsByteTransport(tls) :> IByteTransport)
+                | _ ->
+                    return raise (IOException("TLS upgrade requires a socket-backed transport from INetCapability"))
+        }
+
+    /// Connect to (host, port) through `proxy` using `netCap`, optionally wrapping with Rbt.Tls.
     /// When `not isTls` and `proxy = HttpProxy`, connects to the proxy directly and
     /// caller sends absolute-form request targets.
-    let connectAsync (tlsCtx: TlsClientContext) (isTls: bool) (host: string) (port: int) (proxy: ProxyTarget) (ct: CancellationToken) : Task<IByteTransport> =
+    let connectAsync (netCap: INetCapability) (tlsCtx: TlsClientContext) (isTls: bool) (host: string) (port: int) (proxy: ProxyTarget) (ct: CancellationToken) : Task<IByteTransport> =
         task {
-            let socket = new Socket(SocketType.Stream, ProtocolType.Tcp, NoDelay = true)
+            let effCap = if isNull netCap then DotNetNetCapability.Default else netCap
+            let mutable rawTransport : IByteTransport = null
             try
                 match proxy with
                 | Direct ->
-                    do! socket.ConnectAsync(host, port, ct).ConfigureAwait(false)
-                    if isTls then
-                        let! tls = tlsCtx.ConnectAsync(host, port, socket, ReadOnlyMemory<byte>.Empty, ct).ConfigureAwait(false)
-                        return (new TlsByteTransport(tls) :> IByteTransport)
-                    else
-                        return (new PlainSocketTransport(socket) :> IByteTransport)
+                    let! t = dialEndpointAsync effCap host port ct
+                    rawTransport <- t
+                    return! upgradeTlsIfNeeded tlsCtx isTls host port rawTransport Array.empty<byte> ct
                 | Socks5Proxy(pHost, pPort) ->
-                    do! socket.ConnectAsync(pHost, pPort, ct).ConfigureAwait(false)
-                    do! socks5ConnectAsync socket host port ct
-                    if isTls then
-                        let! tls = tlsCtx.ConnectAsync(host, port, socket, ReadOnlyMemory<byte>.Empty, ct).ConfigureAwait(false)
-                        return (new TlsByteTransport(tls) :> IByteTransport)
-                    else
-                        return (new PlainSocketTransport(socket) :> IByteTransport)
+                    let! t = dialEndpointAsync effCap pHost pPort ct
+                    rawTransport <- t
+                    do! socks5ConnectTransportAsync rawTransport host port ct
+                    return! upgradeTlsIfNeeded tlsCtx isTls host port rawTransport Array.empty<byte> ct
                 | HttpProxy(pHost, pPort) ->
-                    do! socket.ConnectAsync(pHost, pPort, ct).ConfigureAwait(false)
+                    let! t = dialEndpointAsync effCap pHost pPort ct
+                    rawTransport <- t
                     if isTls then
-                        let! preRead = httpConnectTunnelAsync socket host port ct
-                        let! tls = tlsCtx.ConnectAsync(host, port, socket, ReadOnlyMemory<byte>(preRead), ct).ConfigureAwait(false)
-                        return (new TlsByteTransport(tls) :> IByteTransport)
+                        let! preRead = httpConnectTunnelTransportAsync rawTransport host port ct
+                        return! upgradeTlsIfNeeded tlsCtx true host port rawTransport preRead ct
                     else
-                        return (new PlainSocketTransport(socket) :> IByteTransport)
+                        return rawTransport
             with ex ->
-                try socket.Dispose() with _ -> ()
+                if not (isNull rawTransport) then
+                    try rawTransport.Abort() with _ -> ()
                 return raise ex
         }
