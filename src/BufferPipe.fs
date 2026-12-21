@@ -9,15 +9,15 @@ open System.Text
 [<Struct; IsReadOnly>]
 type ByteView(memory: ReadOnlyMemory<byte>) =
     member _.Memory = memory
-    member inline _.Span = memory.Span
-    member inline _.Length = memory.Length
-    member inline _.IsEmpty = memory.IsEmpty
+    member inline this.Span = this.Memory.Span
+    member inline this.Length = this.Memory.Length
+    member inline this.IsEmpty = this.Memory.IsEmpty
 
-    member inline _.Slice(start: int, length: int) =
-        ByteView(memory.Slice(start, length))
+    member inline this.Slice(start: int, length: int) =
+        ByteView(this.Memory.Slice(start, length))
 
-    member inline _.Slice(start: int) =
-        ByteView(memory.Slice(start))
+    member inline this.Slice(start: int) =
+        ByteView(this.Memory.Slice(start))
 
     member _.IndexOf(value: byte) =
         memory.Span.IndexOf(value)

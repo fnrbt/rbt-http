@@ -5,7 +5,7 @@
     <Version>0.1.0</Version>
     <Description>Zero-copy HTTP/1.1 client, proxy tunneling, streaming decompression/encoding pipelines, and RFC 6455 WebSocket client built directly on Rbt.Tls.</Description>
     <PackageReadmeFile>README.md</PackageReadmeFile>
-    <RbtTlsVersion Condition="'$(RbtTlsVersion)' == ''">0.2.0</RbtTlsVersion>
+    <RbtTlsVersion Condition="'$(RbtTlsVersion)' == ''">0.3.0</RbtTlsVersion>
     <NoWarn>$(NoWarn);3391</NoWarn>
   </PropertyGroup>
 
@@ -26,8 +26,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <PackageReference Include="Rbt.Tls" Version="$(RbtTlsVersion)" Condition="'$(RbtTlsProject)' == ''" />
     <ProjectReference Include="$(RbtTlsProject)" Condition="'$(RbtTlsProject)' != ''" />
-    <ProjectReference Include="../../rbt-tls/src/Rbt.Tls.fsproj" Condition="'$(RbtTlsProject)' == '' And Exists('../../rbt-tls/src/Rbt.Tls.fsproj')" />
-    <PackageReference Include="Rbt.Tls" Version="$(RbtTlsVersion)" Condition="'$(RbtTlsProject)' == '' And !Exists('../../rbt-tls/src/Rbt.Tls.fsproj')" />
   </ItemGroup>
 </Project>
