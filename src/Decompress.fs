@@ -239,10 +239,12 @@ type internal StreamingDecompressReader(inner: IBodyReader, mode: DecompressMode
             if not disposed then
                 disposed <- true
                 decoder <- DecNone
+                RbtBytes.zero probe 0 probe.Length
                 let old = outBuf
                 outBuf <- Array.empty<byte>
                 if old.Length > 0 then
-                    ArrayPool<byte>.Shared.Return(old)
+                    RbtBytes.zero old 0 old.Length
+                    ArrayPool<byte>.Shared.Return(old, false)
                 inner.Dispose()
 
 module internal Decompress =

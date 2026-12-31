@@ -182,49 +182,65 @@ let private parseInt64Ascii (s: string) : int64 option =
 [<Literal>]
 let private maxGrowBufBytes = 256 * 1024 * 1024
 
-type private GrowBuf(initialCap: int) =
-    let mutable buf = Array.zeroCreate<byte> (max 64 (min maxGrowBufBytes initialCap))
-    let mutable len = 0
+/// Zero-doubling chunked collector (Rbt.Pipe-style ChunkVec assembly):
+/// accumulates owned exact slices without O(N log N) GrowBuf doubling, and
+/// returns a single owned chunk directly with zero extra copy when possible.
+type private ChunkCollector() =
+    let chunks = ResizeArray<byte[] * int * int>(8)
+    let mutable total = 0
 
-    let ensure (extra: int) =
-        if extra < 0 then
-            invalidArg "extra" "negative length"
-        let needed64 = int64 len + int64 extra
-        if needed64 > int64 maxGrowBufBytes then
-            invalidOp "GrowBuf maximum capacity exceeded"
-        if needed64 > int64 buf.Length then
-            let mutable cap64 = max 64L (int64 buf.Length)
-            while cap64 < needed64 do
-                cap64 <- cap64 * 2L
-            if cap64 > int64 maxGrowBufBytes then
-                cap64 <- int64 maxGrowBufBytes
-            let next = Array.zeroCreate<byte> (int cap64)
-            if len > 0 then RbtBytes.copy buf 0 next 0 len
-            buf <- next
+    member _.Length = total
 
-    member _.Length = len
+    member _.AddOwned(buf: byte[], off: int, count: int) =
+        if count > 0 then
+            if int64 total + int64 count > int64 maxGrowBufBytes then
+                invalidOp "ChunkCollector maximum capacity exceeded"
+            chunks.Add((buf, off, count))
+            total <- total + count
 
     member _.WriteBytes(src: byte[], off: int, count: int) =
         if count > 0 then
-            ensure count
-            RbtBytes.copy src off buf len count
-            len <- len + count
+            if int64 total + int64 count > int64 maxGrowBufBytes then
+                invalidOp "ChunkCollector maximum capacity exceeded"
+            let copy = Array.zeroCreate<byte> count
+            RbtBytes.copy src off copy 0 count
+            chunks.Add((copy, 0, count))
+            total <- total + count
 
     member _.ToArray() : byte[] =
-        sliceBytes buf 0 len
+        if total = 0 then Array.empty<byte>
+        elif chunks.Count = 1 then
+            let (b, o, c) = chunks.[0]
+            if o = 0 && c = b.Length then b
+            else sliceBytes b o c
+        else
+            let out = Array.zeroCreate<byte> total
+            let mutable pos = 0
+            for i = 0 to chunks.Count - 1 do
+                let (b, o, c) = chunks.[i]
+                RbtBytes.copy b o out pos c
+                pos <- pos + c
+            out
 
-let private disposeSlab (_s: SlabBuffer) =
+    member _.ClearSensitive() =
+        for i = 0 to chunks.Count - 1 do
+            let (b, o, c) = chunks.[i]
+            RbtBytes.zero b o c
+        chunks.Clear()
+        total <- 0
+
+let private disposeSlab (s: SlabBuffer) =
 #if !RBT
-    (_s :> IDisposable).Dispose()
+    (s :> IDisposable).Dispose()
 #else
-    ()
+    s.ClearSensitive()
 #endif
 
-let private disposeHeaders (_h: HeaderBlock) =
+let private disposeHeaders (h: HeaderBlock) =
 #if !RBT
-    (_h :> IDisposable).Dispose()
+    (h :> IDisposable).Dispose()
 #else
-    ()
+    h.ClearSensitive()
 #endif
 
 // ---------------------------------------------------------------------------
@@ -545,15 +561,19 @@ let private writeAll (t: SyncTransport) (data: byte[]) (off: int) (len: int) : R
     | Some e -> Error e
     | None -> Ok ()
 
-let private recvInto (t: SyncTransport) (rx: SlabBuffer) (scratch: byte[]) : Result<int, string> =
-    match t.Recv scratch 0 scratch.Length with
+/// Zero-bounce receive: reads directly from transport into `rx`'s writable tail.
+let private recvInto (t: SyncTransport) (rx: SlabBuffer) : Result<int, string> =
+    let dst = rx.GetWritableArray(16384)
+    let off = rx.WriteOffset
+    let avail = dst.Length - off
+    match t.Recv dst off avail with
     | Ok n when n > 0 ->
-        rx.WriteBytes(scratch, 0, n)
+        rx.Advance n
         Ok n
     | Ok _ -> Ok 0
     | Error e -> Error e
 
-let private readHead (t: SyncTransport) (rx: SlabBuffer) (scratch: byte[]) : Result<ParsedHead, string> =
+let private readHead (t: SyncTransport) (rx: SlabBuffer) : Result<ParsedHead, string> =
     let mutable result : Result<ParsedHead, string> option = None
     while result.IsNone do
         match HttpParser.tryParseResponseHead rx maxHeaderBytes maxHeaderCount with
@@ -564,13 +584,15 @@ let private readHead (t: SyncTransport) (rx: SlabBuffer) (scratch: byte[]) : Res
         | Malformed msg ->
             result <- Some (Error msg)
         | NeedMore ->
-            match recvInto t rx scratch with
+            match recvInto t rx with
             | Error e -> result <- Some (Error e)
             | Ok 0 -> result <- Some (Error "Connection closed before HTTP response headers completed")
             | Ok _ -> ()
     result.Value
 
-let private serializeRequest (methodUpper: string) (url: ParsedUrl) (headers: (string * string) list) (body: byte[] option) : Result<byte[], string> =
+/// Serialize HTTP/1.1 request headers straight from SlabBuffer and stream any
+/// request body directly without copying headers or body into an intermediate array.
+let private sendRequest (t: SyncTransport) (methodUpper: string) (url: ParsedUrl) (headers: (string * string) list) (body: byte[] option) : Result<unit, string> =
     let buf = new SlabBuffer(512)
     try
         match HeaderWriter.writeRequestLine methodUpper url.PathAndQuery buf with
@@ -595,71 +617,90 @@ let private serializeRequest (methodUpper: string) (url: ParsedUrl) (headers: (s
             | Some e -> Error e
             | None ->
                 HeaderWriter.writeEndOfHeaders buf
-                match body with
-                | Some b when b.Length > 0 -> buf.WriteBytes(b, 0, b.Length)
-                | _ -> ()
-                Ok (sliceBytes buf.RawBuffer buf.ReadOffset buf.ReadableLength)
+                match writeAll t buf.RawBuffer buf.ReadOffset buf.ReadableLength with
+                | Error e -> Error e
+                | Ok () ->
+                    match body with
+                    | Some b when b.Length > 0 -> writeAll t b 0 b.Length
+                    | _ -> Ok ()
     finally
         disposeSlab buf
 
-let private readBodyBytes (t: SyncTransport) (rx: SlabBuffer) (scratch: byte[]) (framing: BodyFraming) (maxWireBytes: int) : Result<byte[], string> =
+// ---------------------------------------------------------------------------
+// Rbt.Pipe-style streaming body + decompression stages (0 bounce, 0 doubling)
+// ---------------------------------------------------------------------------
+
+type private ChunkSink =
+    { Push: byte[] -> int -> int -> Result<unit, string>
+      Finish: unit -> Result<unit, string> }
+
+let private streamBodyIntoSink (t: SyncTransport) (rx: SlabBuffer) (framing: BodyFraming) (maxWireBytes: int) (sink: ChunkSink) : Result<unit, string> =
     match framing with
-    | FrameNoBody | FrameEmpty -> Ok Array.empty<byte>
+    | FrameNoBody | FrameEmpty -> sink.Finish ()
     | FrameContentLength expected ->
         if expected < 0L || expected > int64 maxWireBytes then
             Error "Response body exceeds MaxResponseBytes"
         else
             let target = int expected
-            let out = GrowBuf(min target 16384)
+            let mutable received = 0
             let mutable err : string option = None
-            while err.IsNone && out.Length < target do
+            while err.IsNone && received < target do
                 let avail = rx.ReadableLength
                 if avail > 0 then
-                    let take = min avail (target - out.Length)
-                    out.WriteBytes(rx.RawBuffer, rx.ReadOffset, take)
-                    rx.Consume take
+                    let take = min avail (target - received)
+                    match sink.Push rx.RawBuffer rx.ReadOffset take with
+                    | Error e -> err <- Some e
+                    | Ok () ->
+                        rx.Consume take
+                        received <- received + take
                 else
-                    match recvInto t rx scratch with
+                    match recvInto t rx with
                     | Error e -> err <- Some e
                     | Ok 0 -> err <- Some "Truncated HTTP response body"
                     | Ok _ -> ()
             match err with
             | Some e -> Error e
-            | None -> Ok (out.ToArray())
+            | None -> sink.Finish ()
     | FrameCloseDelimited ->
-        let out = GrowBuf(4096)
+        let mutable received = 0
         let mutable done_ = false
         let mutable err : string option = None
         while not done_ && err.IsNone do
             let avail = rx.ReadableLength
             if avail > 0 then
-                if out.Length + avail > maxWireBytes then
+                if received + avail > maxWireBytes then
                     err <- Some "Response body exceeds MaxResponseBytes"
                 else
-                    out.WriteBytes(rx.RawBuffer, rx.ReadOffset, avail)
-                    rx.Consume avail
+                    match sink.Push rx.RawBuffer rx.ReadOffset avail with
+                    | Error e -> err <- Some e
+                    | Ok () ->
+                        rx.Consume avail
+                        received <- received + avail
             else
-                match recvInto t rx scratch with
+                match recvInto t rx with
                 | Error e -> err <- Some e
                 | Ok 0 -> done_ <- true
                 | Ok _ -> ()
         match err with
         | Some e -> Error e
-        | None -> Ok (out.ToArray())
+        | None -> sink.Finish ()
     | FrameChunked ->
         let decoder = ChunkedDecoder()
-        let out = GrowBuf(4096)
+        let mutable received = 0
         let mutable done_ = false
         let mutable err : string option = None
         while not done_ && err.IsNone do
             let step = decoder.Step(rx.ReadableSpan)
             match step with
             | ChunkData(relOff, chunkLen, consumed) ->
-                if out.Length + chunkLen > maxWireBytes then
+                if received + chunkLen > maxWireBytes then
                     err <- Some "Response body exceeds MaxResponseBytes"
                 else
-                    out.WriteBytes(rx.RawBuffer, rx.ReadOffset + relOff, chunkLen)
-                    rx.Consume consumed
+                    match sink.Push rx.RawBuffer (rx.ReadOffset + relOff) chunkLen with
+                    | Error e -> err <- Some e
+                    | Ok () ->
+                        rx.Consume consumed
+                        received <- received + chunkLen
             | EndOfBody consumed ->
                 rx.Consume consumed
                 done_ <- true
@@ -667,82 +708,230 @@ let private readBodyBytes (t: SyncTransport) (rx: SlabBuffer) (scratch: byte[]) 
                 err <- Some msg
             | NeedMoreBytes consumed ->
                 if consumed > 0 then rx.Consume consumed
-                match recvInto t rx scratch with
+                match recvInto t rx with
                 | Error e -> err <- Some e
                 | Ok 0 -> err <- Some "Truncated chunked HTTP response body"
                 | Ok _ -> ()
         match err with
         | Some e -> Error e
-        | None -> Ok (out.ToArray())
+        | None -> sink.Finish ()
 
-// ---------------------------------------------------------------------------
-// Streaming decompression via Rbt.Stdlib.Compression (bounded by MaxResponseBytes)
-// ---------------------------------------------------------------------------
+/// Direct exact-buffer fast path for uncompressed Content-Length responses:
+/// allocates the final byte[] once and reads straight from transport into it.
+let private readContentLengthDirect (t: SyncTransport) (rx: SlabBuffer) (expected: int64) (maxWireBytes: int) : Result<byte[], string> =
+    if expected < 0L || expected > int64 maxWireBytes then
+        Error "Response body exceeds MaxResponseBytes"
+    elif expected = 0L then
+        Ok Array.empty<byte>
+    else
+        let target = int expected
+        let out = Array.zeroCreate<byte> target
+        let mutable written = 0
+        let avail = rx.ReadableLength
+        if avail > 0 then
+            let take = min avail target
+            RbtBytes.copy rx.RawBuffer rx.ReadOffset out 0 take
+            rx.Consume take
+            written <- take
+        let mutable err : string option = None
+        while err.IsNone && written < target do
+            match t.Recv out written (target - written) with
+            | Ok n when n > 0 -> written <- written + n
+            | Ok _ -> err <- Some "Truncated HTTP response body"
+            | Error e -> err <- Some e
+        match err with
+        | Some e ->
+            RbtBytes.zero out 0 out.Length
+            Error e
+        | None -> Ok out
 
-let private runDecoder
+let private isZlibHeader (b0: byte) (b1: byte) : bool =
+    (b0 &&& 0x0Fuy) = 8uy
+    && (b0 >>> 4) <= 7uy
+    && (((int b0 <<< 8) ||| int b1) % 31 = 0)
+
+let private makeStreamingDecoderStage
     (step: byte[] -> int -> int -> byte[] -> int -> int -> struct (DecodeStatus * int * int))
     (lastError: unit -> string)
-    (input: byte[])
+    (resetOnNextMember: (unit -> unit) option)
     (maxOut: int)
-    : Result<byte[], string> =
-    if maxOut < 0 then Error "Negative MaxResponseBytes"
-    else
-        let out = GrowBuf(min 4096 (max 64 maxOut))
-        let outChunk = Array.zeroCreate<byte> 16384
-        let mutable inOff = 0
-        let mutable finished = false
-        let mutable err : string option = None
-        let mutable stalls = 0
-        while not finished && err.IsNone do
-            let inRem = input.Length - inOff
-            let struct (status, consumed, written) = step input inOff inRem outChunk 0 outChunk.Length
-            if written > 0 then
-                if out.Length + written > maxOut then
-                    err <- Some "Decompressed response exceeds MaxResponseBytes"
-                else
-                    out.WriteBytes(outChunk, 0, written)
-            inOff <- inOff + consumed
-            if err.IsNone then
-                match status with
-                | Done -> finished <- true
-                | InvalidData ->
-                    let msg = lastError ()
-                    err <- Some (if msg.Length > 0 then msg else "Corrupt compressed response body")
-                | DestinationTooSmall ->
-                    if consumed = 0 && written = 0 then
-                        stalls <- stalls + 1
-                        if stalls > 8 then err <- Some "Decompressor made no progress"
-                    else stalls <- 0
-                | NeedMoreData ->
-                    if inRem = 0 then
-                        err <- Some "Truncated compressed response body"
-                    elif consumed = 0 && written = 0 then
-                        stalls <- stalls + 1
-                        if stalls > 8 then err <- Some "Decompressor stalled on input"
-                    else stalls <- 0
-        match err with
-        | Some e -> Error e
-        | None -> Ok (out.ToArray())
+    (downstream: ChunkSink)
+    : ChunkSink =
+    let outSlab = Array.zeroCreate<byte> 16384
+    let mutable totalOut = 0
+    let mutable seenInput = false
+    let mutable finished = false
+    let mutable awaitingNextMember = false
 
-let private decompressSingle (enc: string) (data: byte[]) (maxOut: int) : Result<byte[], string> =
+    let pump (src: byte[]) (srcOff: int) (srcLen: int) (isEof: bool) : Result<unit, string> =
+        let mutable pos = srcOff
+        let stop = srcOff + srcLen
+        let mutable err : string option = None
+        let mutable keepGoing = true
+        let mutable stalls = 0
+        while keepGoing && err.IsNone do
+            if awaitingNextMember then
+                if pos < stop then
+                    match resetOnNextMember with
+                    | Some reset ->
+                        reset ()
+                        awaitingNextMember <- false
+                    | None ->
+                        finished <- true
+                        keepGoing <- false
+                else
+                    if isEof then finished <- true
+                    keepGoing <- false
+            elif finished then
+                keepGoing <- false
+            elif isEof && not seenInput && resetOnNextMember.IsSome then
+                finished <- true
+                keepGoing <- false
+            else
+                let rem = stop - pos
+                let struct (status, consumed, written) = step src pos rem outSlab 0 outSlab.Length
+                pos <- pos + consumed
+                if written > 0 then
+                    if totalOut + written > maxOut then
+                        err <- Some "Decompressed response exceeds MaxResponseBytes"
+                    else
+                        totalOut <- totalOut + written
+                        match downstream.Push outSlab 0 written with
+                        | Error e -> err <- Some e
+                        | Ok () -> ()
+                if err.IsNone then
+                    match status with
+                    | Done ->
+                        if resetOnNextMember.IsSome then
+                            awaitingNextMember <- true
+                            if pos >= stop then
+                                if isEof then finished <- true
+                                keepGoing <- false
+                        else
+                            finished <- true
+                            keepGoing <- false
+                    | InvalidData ->
+                        let msg = lastError ()
+                        err <- Some (if msg.Length > 0 then msg else "Corrupt compressed response body")
+                    | DestinationTooSmall ->
+                        if consumed = 0 && written = 0 then
+                            stalls <- stalls + 1
+                            if stalls > 8 then err <- Some "Decompressor made no progress"
+                        else stalls <- 0
+                    | NeedMoreData ->
+                        if pos >= stop then
+                            if isEof then err <- Some "Truncated compressed response body"
+                            else keepGoing <- false
+                        elif consumed = 0 && written = 0 then
+                            stalls <- stalls + 1
+                            if stalls > 8 then err <- Some "Decompressor stalled on input"
+                        else stalls <- 0
+        match err with
+        | Some e ->
+            RbtBytes.zero outSlab 0 outSlab.Length
+            Error e
+        | None -> Ok ()
+
+    { Push = fun src off len ->
+          if len <= 0 then Ok ()
+          else
+              seenInput <- true
+              pump src off len false
+      Finish = fun () ->
+          let res =
+              if finished then Ok ()
+              else pump Array.empty<byte> 0 0 true
+          RbtBytes.zero outSlab 0 outSlab.Length
+          match res with
+          | Error e -> Error e
+          | Ok () -> downstream.Finish () }
+
+let private wrapDecompressStage (enc: string) (maxOut: int) (downstream: ChunkSink) : Result<ChunkSink, string> =
     let name = strToLower (strTrim enc)
     if name = "" || name = "identity" then
-        if data.Length > maxOut then Error "Response body exceeds MaxResponseBytes"
-        else Ok data
+        let mutable totalOut = 0
+        Ok { Push = fun src off len ->
+                 if totalOut + len > maxOut then Error "Response body exceeds MaxResponseBytes"
+                 else
+                     totalOut <- totalOut + len
+                     downstream.Push src off len
+             Finish = downstream.Finish }
     elif name = "gzip" || name = "x-gzip" then
         let d = GzipDecoder(maxOut)
-        runDecoder (fun i io il o oo ol -> d.Decompress(i, io, il, o, oo, ol)) (fun () -> d.LastError) data maxOut
-    elif name = "deflate" then
-        let zd = ZlibDecoder(maxOut)
-        match runDecoder (fun i io il o oo ol -> zd.Decompress(i, io, il, o, oo, ol)) (fun () -> zd.LastError) data maxOut with
-        | Ok res -> Ok res
-        | Error _ when zd.TotalOutput = 0 ->
-            let dd = DeflateDecoder(maxOut)
-            runDecoder (fun i io il o oo ol -> dd.Decompress(i, io, il, o, oo, ol)) (fun () -> dd.LastError) data maxOut
-        | Error e -> Error e
+        Ok (makeStreamingDecoderStage
+                (fun i io il o oo ol -> d.Decompress(i, io, il, o, oo, ol))
+                (fun () -> d.LastError)
+                (Some (fun () -> d.Reset()))
+                maxOut
+                downstream)
     elif name = "br" then
         let d = BrotliDecoder(maxOut)
-        runDecoder (fun i io il o oo ol -> d.Decompress(i, io, il, o, oo, ol)) (fun () -> d.LastError) data maxOut
+        Ok (makeStreamingDecoderStage
+                (fun i io il o oo ol -> d.Decompress(i, io, il, o, oo, ol))
+                (fun () -> d.LastError)
+                None
+                maxOut
+                downstream)
+    elif name = "deflate" then
+        // Lazy 2-byte RFC 1950 zlib vs RFC 1951 raw deflate probe without buffering whole body.
+        let mutable inner : ChunkSink option = None
+        let probe = Array.zeroCreate<byte> 2
+        let mutable probeLen = 0
+        let initInner (useZlib: bool) : ChunkSink =
+            if useZlib then
+                let zd = ZlibDecoder(maxOut)
+                makeStreamingDecoderStage
+                    (fun i io il o oo ol -> zd.Decompress(i, io, il, o, oo, ol))
+                    (fun () -> zd.LastError)
+                    None
+                    maxOut
+                    downstream
+            else
+                let dd = DeflateDecoder(maxOut)
+                makeStreamingDecoderStage
+                    (fun i io il o oo ol -> dd.Decompress(i, io, il, o, oo, ol))
+                    (fun () -> dd.LastError)
+                    None
+                    maxOut
+                    downstream
+        Ok { Push = fun src off len ->
+                 if len <= 0 then Ok ()
+                 else
+                     match inner with
+                     | Some s -> s.Push src off len
+                     | None ->
+                         if probeLen = 0 then
+                             if len >= 2 then
+                                 let s = initInner (isZlibHeader src.[off] src.[off + 1])
+                                 inner <- Some s
+                                 s.Push src off len
+                             else
+                                 probe.[0] <- src.[off]
+                                 probeLen <- 1
+                                 Ok ()
+                         else
+                             let s = initInner (isZlibHeader probe.[0] src.[off])
+                             inner <- Some s
+                             let p0 = probe.[0]
+                             probe.[0] <- 0uy
+                             probeLen <- 0
+                             match s.Push [| p0 |] 0 1 with
+                             | Error e -> Error e
+                             | Ok () -> s.Push src off len
+             Finish = fun () ->
+                 match inner with
+                 | Some s -> s.Finish ()
+                 | None ->
+                     if probeLen = 0 then downstream.Finish ()
+                     else
+                         let s = initInner false
+                         inner <- Some s
+                         let p0 = probe.[0]
+                         probe.[0] <- 0uy
+                         probeLen <- 0
+                         match s.Push [| p0 |] 0 1 with
+                         | Error e -> Error e
+                         | Ok () -> s.Finish () }
     else
         Error ("Unsupported Content-Encoding: " + name)
 
@@ -784,24 +973,20 @@ let private parseEncodings (headers: (string * string) list) : Result<string lis
                 i <- if comma < 0 then v.Length + 1 else comma + 1
     match err with
     | Some e -> Error e
-    | None -> Ok [ for k = out.Count - 1 downto 0 do yield out.[k] ]
+    | None ->
+        // Keep wire-to-decoded order: last applied encoding is decoded first.
+        Ok [ for k = out.Count - 1 downto 0 do yield out.[k] ]
 
-let private decompressBody (headers: (string * string) list) (raw: byte[]) (maxOut: int) : Result<byte[], string> =
-    match parseEncodings headers with
-    | Error e -> Error e
-    | Ok encs ->
-        if List.isEmpty encs then
-            if raw.Length > maxOut then Error "Response body exceeds MaxResponseBytes"
-            else Ok raw
-        else
-            let rec apply (cur: byte[]) (rem: string list) =
-                match rem with
-                | [] -> Ok cur
-                | e :: rest ->
-                    match decompressSingle e cur maxOut with
-                    | Ok next -> apply next rest
-                    | Error err -> Error err
-            apply raw encs
+let private buildDecompressPipeline (encs: string list) (maxOut: int) (finalSink: ChunkSink) : Result<ChunkSink, string> =
+    // `encs` is [outermost; ...; innermost]. Wrap from innermost to outermost so outermost runs first.
+    let rec wrapAll (revEncs: string list) (sink: ChunkSink) =
+        match revEncs with
+        | [] -> Ok sink
+        | enc :: rest ->
+            match wrapDecompressStage enc maxOut sink with
+            | Error e -> Error e
+            | Ok wrapped -> wrapAll rest wrapped
+    wrapAll (List.rev encs) finalSink
 
 // ---------------------------------------------------------------------------
 // HTTP/1.1 client with strict redirects
@@ -818,7 +1003,7 @@ let private stripHeadersForRedirect (headers: (string * string) list) (crossOrig
         elif dropBody && (eqIgnoreCase k "Content-Type" || eqIgnoreCase k "Content-Length" || eqIgnoreCase k "Transfer-Encoding") then false
         else true)
 
-let fetchWith (connector: SyncConnector) (req: SyncRequest) : Result<SyncResponse, string> =
+let private fetchCore (connector: SyncConnector) (req: SyncRequest) (streamSink: (byte[] -> int -> int -> Result<unit, string>) option) : Result<SyncResponse, string> =
     if req.MaxResponseBytes < 0 then Error "Negative MaxResponseBytes"
     elif req.MaxRedirects < 0 then Error "Negative MaxRedirects"
     else
@@ -832,22 +1017,18 @@ let fetchWith (connector: SyncConnector) (req: SyncRequest) : Result<SyncRespons
             let mutable curBody = req.Body
             let mutable redirects = 0
             let mutable result : Result<SyncResponse, string> option = None
-            let scratch = Array.zeroCreate<byte> 16384
 
             while result.IsNone do
                 match connector curUrl.Host curUrl.Port (curUrl.Scheme = "https") req.TimeoutMs with
                 | Error e -> result <- Some (Error e)
                 | Ok transport ->
-                    let rx = new SlabBuffer(8192)
+                    let rx = new SlabBuffer(16384)
                     let outcome =
                         try
-                            match serializeRequest curMethod curUrl curHeaders curBody with
+                            match sendRequest transport curMethod curUrl curHeaders curBody with
                             | Error e -> Error e
-                            | Ok wireReq ->
-                                match writeAll transport wireReq 0 wireReq.Length with
-                                | Error e -> Error e
-                                | Ok () ->
-                                    let mutable headRes = readHead transport rx scratch
+                            | Ok () ->
+                                    let mutable headRes = readHead transport rx
                                     let mutable interimCount = 0
                                     while (match headRes with
                                            | Ok h when h.Status >= 100 && h.Status < 200 && h.Status <> 101 && interimCount < 4 ->
@@ -855,7 +1036,7 @@ let fetchWith (connector: SyncConnector) (req: SyncRequest) : Result<SyncRespons
                                                true
                                            | _ -> false) do
                                         interimCount <- interimCount + 1
-                                        headRes <- readHead transport rx scratch
+                                        headRes <- readHead transport rx
                                     match headRes with
                                     | Error e -> Error e
                                     | Ok head ->
@@ -876,13 +1057,61 @@ let fetchWith (connector: SyncConnector) (req: SyncRequest) : Result<SyncRespons
                                                                 let cap = req.MaxResponseBytes + 65536
                                                                 if cap < req.MaxResponseBytes then Int32.MaxValue else max cap req.MaxResponseBytes
                                                             else req.MaxResponseBytes
-                                                        match readBodyBytes transport rx scratch framing maxWire with
-                                                        | Error e -> Error e
-                                                        | Ok rawBody ->
-                                                            match decompressBody head.Headers rawBody req.MaxResponseBytes with
+                                                        match streamSink with
+                                                        | Some onChunk ->
+                                                            let mutable totalDelivered = 0
+                                                            let leafSink =
+                                                                { Push = fun src off len ->
+                                                                      if totalDelivered + len > req.MaxResponseBytes then
+                                                                          Error "Response body exceeds MaxResponseBytes"
+                                                                      else
+                                                                          totalDelivered <- totalDelivered + len
+                                                                          onChunk src off len
+                                                                  Finish = fun () -> Ok () }
+                                                            match buildDecompressPipeline encs req.MaxResponseBytes leafSink with
                                                             | Error e -> Error e
-                                                            | Ok body ->
-                                                                Ok (Choice2Of2 { Status = head.Status; Reason = head.Reason; FinalUrl = formatUrl curUrl; Headers = head.Headers; Body = body })
+                                                            | Ok pipeSink ->
+                                                                match streamBodyIntoSink transport rx framing maxWire pipeSink with
+                                                                | Error e -> Error e
+                                                                | Ok () ->
+                                                                    Ok (Choice2Of2 { Status = head.Status; Reason = head.Reason; FinalUrl = formatUrl curUrl; Headers = head.Headers; Body = Array.empty<byte> })
+                                                        | None ->
+                                                            if not hasEnc then
+                                                                match framing with
+                                                                | FrameContentLength expected ->
+                                                                    match readContentLengthDirect transport rx expected maxWire with
+                                                                    | Error e -> Error e
+                                                                    | Ok body ->
+                                                                        Ok (Choice2Of2 { Status = head.Status; Reason = head.Reason; FinalUrl = formatUrl curUrl; Headers = head.Headers; Body = body })
+                                                                | _ ->
+                                                                    let collector = ChunkCollector()
+                                                                    let leafSink =
+                                                                        { Push = fun src off len ->
+                                                                              collector.WriteBytes(src, off, len)
+                                                                              Ok ()
+                                                                          Finish = fun () -> Ok () }
+                                                                    match streamBodyIntoSink transport rx framing maxWire leafSink with
+                                                                    | Error e ->
+                                                                        collector.ClearSensitive()
+                                                                        Error e
+                                                                    | Ok () ->
+                                                                        Ok (Choice2Of2 { Status = head.Status; Reason = head.Reason; FinalUrl = formatUrl curUrl; Headers = head.Headers; Body = collector.ToArray() })
+                                                            else
+                                                                let collector = ChunkCollector()
+                                                                let leafSink =
+                                                                    { Push = fun src off len ->
+                                                                          collector.WriteBytes(src, off, len)
+                                                                          Ok ()
+                                                                      Finish = fun () -> Ok () }
+                                                                match buildDecompressPipeline encs req.MaxResponseBytes leafSink with
+                                                                | Error e -> Error e
+                                                                | Ok pipeSink ->
+                                                                    match streamBodyIntoSink transport rx framing maxWire pipeSink with
+                                                                    | Error e ->
+                                                                        collector.ClearSensitive()
+                                                                        Error e
+                                                                    | Ok () ->
+                                                                        Ok (Choice2Of2 { Status = head.Status; Reason = head.Reason; FinalUrl = formatUrl curUrl; Headers = head.Headers; Body = collector.ToArray() })
                                         finally
                                             disposeHeaders head.RawHeaders
                         finally
@@ -909,6 +1138,14 @@ let fetchWith (connector: SyncConnector) (req: SyncRequest) : Result<SyncRespons
                                 curUrl <- nextUrl
                                 redirects <- redirects + 1
             result.Value
+
+let fetchWith (connector: SyncConnector) (req: SyncRequest) : Result<SyncResponse, string> =
+    fetchCore connector req None
+
+/// Rbt.Pipe-style streaming fetch: pipes framed & decompressed body chunks
+/// directly to `onChunk` with zero intermediate bounce or whole-body accumulation.
+let fetchStreamWith (connector: SyncConnector) (req: SyncRequest) (onChunk: byte[] -> int -> int -> Result<unit, string>) : Result<SyncResponse, string> =
+    fetchCore connector req (Some onChunk)
 
 // ---------------------------------------------------------------------------
 // RFC 6455 WebSocket client
@@ -952,13 +1189,12 @@ let wsConnectWithRng
                 match connector target.Host target.Port (target.Scheme = "https") timeoutMs with
                 | Error e -> Error e
                 | Ok transport ->
-                    let rx = new SlabBuffer(8192)
-                    let scratch = Array.zeroCreate<byte> 16384
+                    let rx = new SlabBuffer(16384)
                     let res =
                         match writeAll transport wireReq 0 wireReq.Length with
                         | Error e -> Error e
                         | Ok () ->
-                            match readHead transport rx scratch with
+                            match readHead transport rx with
                             | Error e -> Error e
                             | Ok head ->
                                 try
@@ -966,7 +1202,7 @@ let wsConnectWithRng
                                     match WebSocketCore.validateUpgradeResponse head.Status reasonView head.RawHeaders expectedAccept cleanProtos with
                                     | Error e -> Error e
                                     | Ok neg ->
-                                        Ok { Transport = transport; RxBuf = rx; Scratch = scratch; RandBytes = randBytes; NegotiatedProtocol = neg; Closed = false }
+                                        Ok { Transport = transport; RxBuf = rx; Scratch = Array.empty<byte>; RandBytes = randBytes; NegotiatedProtocol = neg; Closed = false }
                                 finally
                                     disposeHeaders head.RawHeaders
                     match res with
@@ -1023,14 +1259,14 @@ let wsRecv (ws: SyncWsClient) : Result<SyncWsMessage, string> =
     let maxFrameBytes = 16777216
     let mutable fragOpcode : byte = 0uy
     let mutable fragActive = false
-    let fragBuf = GrowBuf(256)
+    let fragBuf = ChunkCollector()
     let mutable result : Result<SyncWsMessage, string> option = None
 
     while result.IsNone do
         match WebSocketCore.tryPeekFrameHeader ws.RxBuf.ReadableSpan true with
         | HeaderError msg -> result <- Some (Error msg)
         | NeedMoreHeader ->
-            match recvInto ws.Transport ws.RxBuf ws.Scratch with
+            match recvInto ws.Transport ws.RxBuf with
             | Error e -> result <- Some (Error e)
             | Ok 0 -> result <- Some (Error "WebSocket connection closed unexpectedly")
             | Ok _ -> ()
@@ -1046,7 +1282,7 @@ let wsRecv (ws: SyncWsClient) : Result<SyncWsMessage, string> =
                 else
                     let mutable haveAll = ws.RxBuf.ReadableLength >= totalNeed
                     while not haveAll && result.IsNone do
-                        match recvInto ws.Transport ws.RxBuf ws.Scratch with
+                        match recvInto ws.Transport ws.RxBuf with
                         | Error e -> result <- Some (Error e)
                         | Ok 0 -> result <- Some (Error "WebSocket frame truncated")
                         | Ok _ -> haveAll <- ws.RxBuf.ReadableLength >= totalNeed

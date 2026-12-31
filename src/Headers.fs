@@ -121,6 +121,10 @@ type HeaderBlock internal (slab: byte[], slabOwned: bool, headers: HeaderView[],
     member _.ToPairs() : (string * string) list =
         [ for i in 0 .. count - 1 -> entries.[i].Name.ToAsciiString(), entries.[i].Value.ToAsciiString() ]
 
+    member _.ClearSensitive() =
+        if slabOwned && backing.Length > 0 then
+            RbtBytes.zero backing 0 backing.Length
+
 #if !RBT
     interface IDisposable with
         member _.Dispose() =
@@ -131,9 +135,10 @@ type HeaderBlock internal (slab: byte[], slabOwned: bool, headers: HeaderView[],
                 backing <- Array.empty<byte>
                 entries <- Array.empty<HeaderView>
                 if slabOwned && s.Length > 0 then
-                    ArrayPool<byte>.Shared.Return(s)
+                    RbtBytes.zero s 0 s.Length
+                    ArrayPool<byte>.Shared.Return(s, false)
                 if e.Length > 0 then
-                    ArrayPool<HeaderView>.Shared.Return(e)
+                    ArrayPool<HeaderView>.Shared.Return(e, true)
 #endif
 
 /// Result of attempting to parse an HTTP/1.x response status line + header block.
@@ -275,7 +280,7 @@ module HttpParser =
 #else
                                         let grown = ArrayPool<HeaderView>.Shared.Rent(arr.Length * 2)
                                         Array.Copy(arr, 0, grown, 0, count)
-                                        ArrayPool<HeaderView>.Shared.Return(arr)
+                                        ArrayPool<HeaderView>.Shared.Return(arr, true)
                                         arr <- grown
 #endif
                                     let nameView = ByteView(slabMem.Slice(pos, colon - pos))
@@ -293,8 +298,11 @@ module HttpParser =
                     match err with
                     | Some msg ->
 #if !RBT
-                        ArrayPool<byte>.Shared.Return(slab)
-                        ArrayPool<HeaderView>.Shared.Return(arr)
+                        RbtBytes.zero slab 0 slab.Length
+                        ArrayPool<byte>.Shared.Return(slab, false)
+                        ArrayPool<HeaderView>.Shared.Return(arr, true)
+#else
+                        RbtBytes.zero slab 0 slab.Length
 #endif
                         Malformed msg
                     | None ->

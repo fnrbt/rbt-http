@@ -3,14 +3,55 @@ namespace Rbt.Http
 open System
 #if !RBT
 open System.Buffers
+open System.Security.Cryptography
 open System.Text
 #endif
 open System.Runtime.CompilerServices
 
 module internal RbtBytes =
     let copy (src: byte[]) (srcOff: int) (dst: byte[]) (dstOff: int) (len: int) =
-        for i = 0 to len - 1 do
-            dst.[dstOff + i] <- src.[srcOff + i]
+        if len > 0 then
+#if RBT
+            let mutable i = 0
+            let limit8 = len - 7
+            while i < limit8 do
+                dst.[dstOff + i]     <- src.[srcOff + i]
+                dst.[dstOff + i + 1] <- src.[srcOff + i + 1]
+                dst.[dstOff + i + 2] <- src.[srcOff + i + 2]
+                dst.[dstOff + i + 3] <- src.[srcOff + i + 3]
+                dst.[dstOff + i + 4] <- src.[srcOff + i + 4]
+                dst.[dstOff + i + 5] <- src.[srcOff + i + 5]
+                dst.[dstOff + i + 6] <- src.[srcOff + i + 6]
+                dst.[dstOff + i + 7] <- src.[srcOff + i + 7]
+                i <- i + 8
+            while i < len do
+                dst.[dstOff + i] <- src.[srcOff + i]
+                i <- i + 1
+#else
+            Buffer.BlockCopy(src, srcOff, dst, dstOff, len)
+#endif
+
+    let zero (buf: byte[]) (off: int) (len: int) =
+        if len > 0 then
+#if RBT
+            let mutable i = 0
+            let limit8 = len - 7
+            while i < limit8 do
+                buf.[off + i]     <- 0uy
+                buf.[off + i + 1] <- 0uy
+                buf.[off + i + 2] <- 0uy
+                buf.[off + i + 3] <- 0uy
+                buf.[off + i + 4] <- 0uy
+                buf.[off + i + 5] <- 0uy
+                buf.[off + i + 6] <- 0uy
+                buf.[off + i + 7] <- 0uy
+                i <- i + 8
+            while i < len do
+                buf.[off + i] <- 0uy
+                i <- i + 1
+#else
+            CryptographicOperations.ZeroMemory(Span<byte>(buf, off, len))
+#endif
 
     let decodeAscii (src: byte[]) (off: int) (len: int) : string =
         if len <= 0 then ""
@@ -230,11 +271,8 @@ type SlabBuffer(initialCapacity: int) =
             if needed64 > int64 maxSlabBytes then
                 invalidOp "SlabBuffer maximum capacity exceeded"
             if readPos > 0 && int64 buf.Length - int64 live >= int64 minBytes then
-#if RBT
                 if live > 0 then RbtBytes.copy buf readPos buf 0 live
-#else
-                Buffer.BlockCopy(buf, readPos, buf, 0, live)
-#endif
+                if writePos > live then RbtBytes.zero buf live (writePos - live)
                 readPos <- 0
                 writePos <- live
             else
@@ -243,22 +281,26 @@ type SlabBuffer(initialCapacity: int) =
                     nextSize64 <- nextSize64 * 2L
                 if nextSize64 > int64 maxSlabBytes then
                     nextSize64 <- int64 maxSlabBytes
-                let nextSize = int nextSize64
+                let allocLen = int nextSize64
 #if RBT
-                let next = Array.zeroCreate<byte> nextSize
+                let next = Array.zeroCreate<byte> allocLen
                 if live > 0 then RbtBytes.copy buf readPos next 0 live
+                let old = buf
                 buf <- next
                 readPos <- 0
                 writePos <- live
+                if old.Length > 0 then RbtBytes.zero old 0 old.Length
 #else
-                let next = ArrayPool<byte>.Shared.Rent(nextSize)
+                let next = ArrayPool<byte>.Shared.Rent(allocLen)
                 if live > 0 then
                     Buffer.BlockCopy(buf, readPos, next, 0, live)
                 let old = buf
                 buf <- next
                 readPos <- 0
                 writePos <- live
-                ArrayPool<byte>.Shared.Return(old)
+                if old.Length > 0 then
+                    RbtBytes.zero old 0 old.Length
+                    ArrayPool<byte>.Shared.Return(old, false)
 #endif
 
     member _.ReadableLength = writePos - readPos
@@ -326,6 +368,12 @@ type SlabBuffer(initialCapacity: int) =
 #endif
             writePos <- writePos + data.Length
 
+    member _.ClearSensitive() =
+        if buf.Length > 0 then
+            RbtBytes.zero buf 0 buf.Length
+        readPos <- 0
+        writePos <- 0
+
 #if !RBT
     interface IBufferWriter<byte> with
         member _.GetMemory(sizeHint) =
@@ -346,5 +394,6 @@ type SlabBuffer(initialCapacity: int) =
                 readPos <- 0
                 writePos <- 0
                 if old.Length > 0 then
-                    ArrayPool<byte>.Shared.Return(old)
+                    RbtBytes.zero old 0 old.Length
+                    ArrayPool<byte>.Shared.Return(old, false)
 #endif

@@ -177,7 +177,8 @@ type IncrementalTextDecoder(encoding: Encoding) =
             while nextSize < needed do nextSize <- nextSize * 2
             let old = charBuf
             charBuf <- ArrayPool<char>.Shared.Rent(nextSize)
-            ArrayPool<char>.Shared.Return(old)
+            Array.Clear(old, 0, old.Length)
+            ArrayPool<char>.Shared.Return(old, false)
 
     member _.DecodeChunk(bytes: ReadOnlySpan<byte>, flush: bool, emit: ReadOnlyMemory<char> -> unit) =
         let mutable rem = bytes
@@ -222,7 +223,8 @@ type IncrementalTextDecoder(encoding: Encoding) =
                 let old = charBuf
                 charBuf <- Array.empty<char>
                 if old.Length > 0 then
-                    ArrayPool<char>.Shared.Return(old)
+                    Array.Clear(old, 0, old.Length)
+                    ArrayPool<char>.Shared.Return(old, false)
 #else
 let utf8ByteCount (text: string) : int =
     if isNull text || text.Length = 0 then 0
