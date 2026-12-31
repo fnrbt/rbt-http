@@ -164,9 +164,9 @@ type internal ConnectionPool(tlsCtx: TlsClientContext, netCap: INetCapability, m
 /// Lease callback: releases a connection either cleanly back to the pool or aborts it.
 type internal LeaseRelease = bool -> unit
 
-type internal EmptyBodyReader(release: LeaseRelease, declared: int64 voption) =
+type internal EmptyBodyReader(keepAlive: bool, release: LeaseRelease, declared: int64 voption) =
     let mutable doneFlag = 0
-    do release true
+    do release keepAlive
     interface IBodyReader with
         member _.DeclaredLength = declared
         member _.ReadAsync(_ct) = ValueTask<ReadOnlyMemory<byte>>(ReadOnlyMemory<byte>.Empty)

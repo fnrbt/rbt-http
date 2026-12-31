@@ -212,11 +212,24 @@ type SlabBuffer(initialCapacity: int) =
     let mutable writePos = 0
     let mutable disposed = false
 
+    let maxSlabBytes = 256 * 1024 * 1024
+
     let ensureFree (minBytes: int) =
+        if disposed || buf.Length = 0 then
+#if RBT
+            invalidOp "SlabBuffer is disposed"
+#else
+            raise (ObjectDisposedException("SlabBuffer"))
+#endif
+        if minBytes < 0 then
+            raise (ArgumentOutOfRangeException("minBytes"))
         let free = buf.Length - writePos
         if free < minBytes then
             let live = writePos - readPos
-            if readPos > 0 && buf.Length - live >= minBytes then
+            let needed64 = int64 live + int64 minBytes
+            if needed64 > int64 maxSlabBytes then
+                invalidOp "SlabBuffer maximum capacity exceeded"
+            if readPos > 0 && int64 buf.Length - int64 live >= int64 minBytes then
 #if RBT
                 if live > 0 then RbtBytes.copy buf readPos buf 0 live
 #else
@@ -225,10 +238,12 @@ type SlabBuffer(initialCapacity: int) =
                 readPos <- 0
                 writePos <- live
             else
-                let mutable nextSize = buf.Length * 2
-                let needed = live + minBytes
-                while nextSize < needed do
-                    nextSize <- nextSize * 2
+                let mutable nextSize64 = max 256L (int64 buf.Length * 2L)
+                while nextSize64 < needed64 do
+                    nextSize64 <- nextSize64 * 2L
+                if nextSize64 > int64 maxSlabBytes then
+                    nextSize64 <- int64 maxSlabBytes
+                let nextSize = int nextSize64
 #if RBT
                 let next = Array.zeroCreate<byte> nextSize
                 if live > 0 then RbtBytes.copy buf readPos next 0 live

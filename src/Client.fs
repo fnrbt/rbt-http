@@ -130,12 +130,13 @@ type FetchClient(proxyConfig: ProxyConfig, defaultDecompress: bool, defaultHeade
                                         outcome <- ValueSome (Error (ProtocolError msg))
                                     | Ok (kind, keepAlive) ->
                                         let release = fun reuse -> pool.Return(conn, reuse)
+                                        let canReuse = keepAlive && status <> 101
                                         let rawReader : IBodyReader =
                                             match kind with
-                                            | FrameNoBody -> new EmptyBodyReader(release, ValueNone) :> IBodyReader
-                                            | FrameEmpty -> new EmptyBodyReader(release, ValueSome 0L) :> IBodyReader
-                                            | FrameContentLength len -> new ZeroCopyContentLengthReader(conn, len, keepAlive, release) :> IBodyReader
-                                            | FrameChunked -> new ChunkedBodyReader(conn, keepAlive, release) :> IBodyReader
+                                            | FrameNoBody -> new EmptyBodyReader(canReuse, release, ValueNone) :> IBodyReader
+                                            | FrameEmpty -> new EmptyBodyReader(canReuse, release, ValueSome 0L) :> IBodyReader
+                                            | FrameContentLength len -> new ZeroCopyContentLengthReader(conn, len, canReuse, release) :> IBodyReader
+                                            | FrameChunked -> new ChunkedBodyReader(conn, canReuse, release) :> IBodyReader
                                             | FrameCloseDelimited -> new CloseDelimitedBodyReader(conn, release) :> IBodyReader
                                         handedOff <- true
                                         outcome <- ValueSome (Ok (status, reason, respHeaders, rawReader))
@@ -227,7 +228,7 @@ type FetchClient(proxyConfig: ProxyConfig, defaultDecompress: bool, defaultHeade
                                 | None ->
                                     let wrapResult =
                                         if request.Decompress && status <> 204 && status <> 304 && curMethod <> Head then
-                                            Decompress.wrap (respHeaders.TryGetFirst(HeaderNames.ContentEncoding())) rawReader
+                                            Decompress.wrapHeaders respHeaders rawReader
                                         else
                                             Ok rawReader
                                     match wrapResult with

@@ -179,16 +179,26 @@ let private parseInt64Ascii (s: string) : int64 option =
             i <- i + 1
         if ok then Some acc else None
 
+[<Literal>]
+let private maxGrowBufBytes = 256 * 1024 * 1024
+
 type private GrowBuf(initialCap: int) =
-    let mutable buf = Array.zeroCreate<byte> (max 64 initialCap)
+    let mutable buf = Array.zeroCreate<byte> (max 64 (min maxGrowBufBytes initialCap))
     let mutable len = 0
 
     let ensure (extra: int) =
-        let needed = len + extra
-        if needed > buf.Length then
-            let mutable cap = buf.Length
-            while cap < needed do cap <- cap * 2
-            let next = Array.zeroCreate<byte> cap
+        if extra < 0 then
+            invalidArg "extra" "negative length"
+        let needed64 = int64 len + int64 extra
+        if needed64 > int64 maxGrowBufBytes then
+            invalidOp "GrowBuf maximum capacity exceeded"
+        if needed64 > int64 buf.Length then
+            let mutable cap64 = max 64L (int64 buf.Length)
+            while cap64 < needed64 do
+                cap64 <- cap64 * 2L
+            if cap64 > int64 maxGrowBufBytes then
+                cap64 <- int64 maxGrowBufBytes
+            let next = Array.zeroCreate<byte> (int cap64)
             if len > 0 then RbtBytes.copy buf 0 next 0 len
             buf <- next
 
@@ -447,45 +457,56 @@ let private removeDotSegments (path: string) : string =
             out <- out + "/" + segs.[k]
         if trailingSlash then out + "/" else out
 
-let resolveRedirectUrl (current: ParsedUrl) (location: string) : Result<ParsedUrl, string> =
+let resolveRedirectUrlWithDowngrade (allowDowngrade: bool) (current: ParsedUrl) (location: string) : Result<ParsedUrl, string> =
     let loc = strTrim location
     if loc.Length = 0 || hasCtlOrSpace loc then Error "Invalid redirect Location"
     else
-        let hashPos = strIndexOf loc '#' 0
-        let noFrag = if hashPos >= 0 then strSlice loc 0 hashPos else loc
-        if noFrag.Length = 0 then Ok current
-        else
-            let colon = strIndexOf noFrag ':' 0
-            let slash = strIndexOf noFrag '/' 0
-            let qmark = strIndexOf noFrag '?' 0
-            let firstDelim =
-                let a = if slash < 0 then noFrag.Length else slash
-                let b = if qmark < 0 then noFrag.Length else qmark
-                min a b
-            if colon > 0 && colon < firstDelim then
-                parseUrlWithSchemes noFrag false
-            elif noFrag.Length >= 2 && noFrag.[0] = '/' && noFrag.[1] = '/' then
-                parseUrlWithSchemes (current.Scheme + ":" + noFrag) false
-            elif noFrag.[0] = '/' then
-                let q = strIndexOf noFrag '?' 0
-                let p = if q >= 0 then strSlice noFrag 0 q else noFrag
-                let qs = if q >= 0 then strSlice noFrag q (noFrag.Length - q) else ""
-                Ok { current with PathAndQuery = removeDotSegments p + qs }
-            elif noFrag.[0] = '?' then
-                let cq = strIndexOf current.PathAndQuery '?' 0
-                let basePath = if cq >= 0 then strSlice current.PathAndQuery 0 cq else current.PathAndQuery
-                Ok { current with PathAndQuery = basePath + noFrag }
+        let resolved =
+            let hashPos = strIndexOf loc '#' 0
+            let noFrag = if hashPos >= 0 then strSlice loc 0 hashPos else loc
+            if noFrag.Length = 0 then Ok current
             else
-                let cq = strIndexOf current.PathAndQuery '?' 0
-                let curPath = if cq >= 0 then strSlice current.PathAndQuery 0 cq else current.PathAndQuery
-                let mutable lastSlash = -1
-                for k = 0 to curPath.Length - 1 do
-                    if curPath.[k] = '/' then lastSlash <- k
-                let dir = if lastSlash >= 0 then strSlice curPath 0 (lastSlash + 1) else "/"
-                let q = strIndexOf noFrag '?' 0
-                let relPath = if q >= 0 then strSlice noFrag 0 q else noFrag
-                let qs = if q >= 0 then strSlice noFrag q (noFrag.Length - q) else ""
-                Ok { current with PathAndQuery = removeDotSegments (dir + relPath) + qs }
+                let colon = strIndexOf noFrag ':' 0
+                let slash = strIndexOf noFrag '/' 0
+                let qmark = strIndexOf noFrag '?' 0
+                let firstDelim =
+                    let a = if slash < 0 then noFrag.Length else slash
+                    let b = if qmark < 0 then noFrag.Length else qmark
+                    min a b
+                if colon > 0 && colon < firstDelim then
+                    parseUrlWithSchemes noFrag false
+                elif noFrag.Length >= 2 && noFrag.[0] = '/' && noFrag.[1] = '/' then
+                    parseUrlWithSchemes (current.Scheme + ":" + noFrag) false
+                elif noFrag.[0] = '/' then
+                    let q = strIndexOf noFrag '?' 0
+                    let p = if q >= 0 then strSlice noFrag 0 q else noFrag
+                    let qs = if q >= 0 then strSlice noFrag q (noFrag.Length - q) else ""
+                    Ok { current with PathAndQuery = removeDotSegments p + qs }
+                elif noFrag.[0] = '?' then
+                    let cq = strIndexOf current.PathAndQuery '?' 0
+                    let basePath = if cq >= 0 then strSlice current.PathAndQuery 0 cq else current.PathAndQuery
+                    Ok { current with PathAndQuery = basePath + noFrag }
+                else
+                    let cq = strIndexOf current.PathAndQuery '?' 0
+                    let curPath = if cq >= 0 then strSlice current.PathAndQuery 0 cq else current.PathAndQuery
+                    let mutable lastSlash = -1
+                    for k = 0 to curPath.Length - 1 do
+                        if curPath.[k] = '/' then lastSlash <- k
+                    let dir = if lastSlash >= 0 then strSlice curPath 0 (lastSlash + 1) else "/"
+                    let q = strIndexOf noFrag '?' 0
+                    let relPath = if q >= 0 then strSlice noFrag 0 q else noFrag
+                    let qs = if q >= 0 then strSlice noFrag q (noFrag.Length - q) else ""
+                    Ok { current with PathAndQuery = removeDotSegments (dir + relPath) + qs }
+        match resolved with
+        | Error e -> Error e
+        | Ok nextUrl ->
+            if not allowDowngrade && current.Scheme = "https" && nextUrl.Scheme = "http" then
+                Error "Refusing HTTPS to HTTP redirect downgrade"
+            else
+                Ok nextUrl
+
+let resolveRedirectUrl (current: ParsedUrl) (location: string) : Result<ParsedUrl, string> =
+    resolveRedirectUrlWithDowngrade false current location
 
 // ---------------------------------------------------------------------------
 // HTTP/1.x head parsing & transport I/O (reusing HttpParser, Http1Core, SlabBuffer)
@@ -725,34 +746,62 @@ let private decompressSingle (enc: string) (data: byte[]) (maxOut: int) : Result
     else
         Error ("Unsupported Content-Encoding: " + name)
 
-let private parseEncodings (headers: (string * string) list) : string list =
+[<Literal>]
+let private maxEncodingChainDepth = 3
+[<Literal>]
+let private maxEncodingTokens = 8
+
+let private parseEncodings (headers: (string * string) list) : Result<string list, string> =
     let out = ResizeArray<string>()
+    let mutable tokenCount = 0
+    let mutable err : string option = None
     for (k, v) in headers do
-        if eqIgnoreCase k "Content-Encoding" then
+        if err.IsNone && eqIgnoreCase k "Content-Encoding" then
             let mutable i = 0
-            while i <= v.Length do
+            while err.IsNone && i <= v.Length do
                 let comma = strIndexOf v ',' i
                 let stop = if comma < 0 then v.Length else comma
                 let part = strTrim (strSlice v i (stop - i))
-                if part.Length > 0 && not (eqIgnoreCase part "identity") then
-                    out.Add(strToLower part)
+                if part.Length > 0 then
+                    tokenCount <- tokenCount + 1
+                    if tokenCount > maxEncodingTokens then
+                        err <- Some "Too many Content-Encoding tokens"
+                    elif not (eqIgnoreCase part "identity") then
+                        let lower = strToLower part
+                        let canonical = if lower = "x-gzip" then "gzip" else lower
+                        if canonical <> "gzip" && canonical <> "deflate" && canonical <> "br" then
+                            err <- Some ("Unsupported Content-Encoding: " + part)
+                        else
+                            let mutable dup = false
+                            for j = 0 to out.Count - 1 do
+                                if out.[j] = canonical then dup <- true
+                            if dup then
+                                err <- Some ("Duplicate Content-Encoding: " + part)
+                            elif out.Count >= maxEncodingChainDepth then
+                                err <- Some "Content-Encoding chain depth exceeds maximum (3)"
+                            else
+                                out.Add(canonical)
                 i <- if comma < 0 then v.Length + 1 else comma + 1
-    [ for k = out.Count - 1 downto 0 do yield out.[k] ]
+    match err with
+    | Some e -> Error e
+    | None -> Ok [ for k = out.Count - 1 downto 0 do yield out.[k] ]
 
 let private decompressBody (headers: (string * string) list) (raw: byte[]) (maxOut: int) : Result<byte[], string> =
-    let encs = parseEncodings headers
-    if List.isEmpty encs then
-        if raw.Length > maxOut then Error "Response body exceeds MaxResponseBytes"
-        else Ok raw
-    else
-        let rec apply (cur: byte[]) (rem: string list) =
-            match rem with
-            | [] -> Ok cur
-            | e :: rest ->
-                match decompressSingle e cur maxOut with
-                | Ok next -> apply next rest
-                | Error err -> Error err
-        apply raw encs
+    match parseEncodings headers with
+    | Error e -> Error e
+    | Ok encs ->
+        if List.isEmpty encs then
+            if raw.Length > maxOut then Error "Response body exceeds MaxResponseBytes"
+            else Ok raw
+        else
+            let rec apply (cur: byte[]) (rem: string list) =
+                match rem with
+                | [] -> Ok cur
+                | e :: rest ->
+                    match decompressSingle e cur maxOut with
+                    | Ok next -> apply next rest
+                    | Error err -> Error err
+            apply raw encs
 
 // ---------------------------------------------------------------------------
 // HTTP/1.1 client with strict redirects
@@ -818,19 +867,22 @@ let fetchWith (connector: SyncConnector) (req: SyncRequest) : Result<SyncRespons
                                                 if isSyncRedirectStatus head.Status && (findHeader head.Headers "Location").IsSome then
                                                     Ok (Choice1Of2 (head.Status, head.Headers))
                                                 else
-                                                    let hasEnc = not (List.isEmpty (parseEncodings head.Headers))
-                                                    let maxWire =
-                                                        if hasEnc then
-                                                            let cap = req.MaxResponseBytes + 65536
-                                                            if cap < req.MaxResponseBytes then Int32.MaxValue else max cap req.MaxResponseBytes
-                                                        else req.MaxResponseBytes
-                                                    match readBodyBytes transport rx scratch framing maxWire with
+                                                    match parseEncodings head.Headers with
                                                     | Error e -> Error e
-                                                    | Ok rawBody ->
-                                                        match decompressBody head.Headers rawBody req.MaxResponseBytes with
+                                                    | Ok encs ->
+                                                        let hasEnc = not (List.isEmpty encs)
+                                                        let maxWire =
+                                                            if hasEnc then
+                                                                let cap = req.MaxResponseBytes + 65536
+                                                                if cap < req.MaxResponseBytes then Int32.MaxValue else max cap req.MaxResponseBytes
+                                                            else req.MaxResponseBytes
+                                                        match readBodyBytes transport rx scratch framing maxWire with
                                                         | Error e -> Error e
-                                                        | Ok body ->
-                                                            Ok (Choice2Of2 { Status = head.Status; Reason = head.Reason; FinalUrl = formatUrl curUrl; Headers = head.Headers; Body = body })
+                                                        | Ok rawBody ->
+                                                            match decompressBody head.Headers rawBody req.MaxResponseBytes with
+                                                            | Error e -> Error e
+                                                            | Ok body ->
+                                                                Ok (Choice2Of2 { Status = head.Status; Reason = head.Reason; FinalUrl = formatUrl curUrl; Headers = head.Headers; Body = body })
                                         finally
                                             disposeHeaders head.RawHeaders
                         finally

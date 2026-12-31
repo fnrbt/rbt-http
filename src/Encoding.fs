@@ -13,6 +13,53 @@ let utf8ByteCount (text: string) : int =
     if String.IsNullOrEmpty text then 0
     else Encoding.UTF8.GetByteCount(text)
 
+/// RFC 9110 §5.6.2 token character (`tchar`) check.
+let inline isTokenChar (c: char) : bool =
+    let code = int c
+    (code >= 0x30 && code <= 0x39) || // 0-9
+    (code >= 0x41 && code <= 0x5A) || // A-Z
+    (code >= 0x61 && code <= 0x7A) || // a-z
+    c = '!' || c = '#' || c = '$' || c = '%' || c = '&' ||
+    c = '\'' || c = '*' || c = '+' || c = '-' || c = '.' ||
+    c = '^' || c = '_' || c = '`' || c = '|' || c = '~'
+
+/// Write a strict RFC 9110 token (HTTP method / header field name) directly into `dest`.
+/// Rejects empty strings, whitespace, `:`, CTLs, and any non-tchar byte.
+let writeToken (text: string) (dest: IBufferWriter<byte>) : bool =
+    if String.IsNullOrEmpty text then false
+    else
+        let n = text.Length
+        let dst = dest.GetSpan(n)
+        let mutable ok = true
+        let mutable i = 0
+        while ok && i < n do
+            let c = text.[i]
+            if not (isTokenChar c) then
+                ok <- false
+            else
+                dst.[i] <- byte (int c)
+                i <- i + 1
+        if ok then dest.Advance(n)
+        ok
+
+/// Write an HTTP request target directly into `dest`, rejecting whitespace, CTLs, DEL, and non-ASCII.
+let writeRequestTarget (text: string) (dest: IBufferWriter<byte>) : bool =
+    if String.IsNullOrEmpty text then false
+    else
+        let n = text.Length
+        let dst = dest.GetSpan(n)
+        let mutable ok = true
+        let mutable i = 0
+        while ok && i < n do
+            let code = int text.[i]
+            if code <= 0x20 || code >= 0x7F then
+                ok <- false
+            else
+                dst.[i] <- byte code
+                i <- i + 1
+        if ok then dest.Advance(n)
+        ok
+
 /// Write ASCII text directly into `dest`, validating no CTL (< 0x20 except optional tab)
 /// or DEL (0x7F) or non-ASCII bytes appear. Returns false if any character is rejected.
 let writeAscii (text: string) (allowTab: bool) (dest: IBufferWriter<byte>) : bool =
@@ -199,6 +246,55 @@ let utf8ByteCount (text: string) : int =
             else total <- total + 4
             i <- i + 1
         total
+
+/// RFC 9110 §5.6.2 token character (`tchar`) check.
+let inline isTokenChar (c: char) : bool =
+    let code = int c
+    (code >= 0x30 && code <= 0x39) || // 0-9
+    (code >= 0x41 && code <= 0x5A) || // A-Z
+    (code >= 0x61 && code <= 0x7A) || // a-z
+    c = '!' || c = '#' || c = '$' || c = '%' || c = '&' ||
+    c = '\'' || c = '*' || c = '+' || c = '-' || c = '.' ||
+    c = '^' || c = '_' || c = '`' || c = '|' || c = '~'
+
+/// Write a strict RFC 9110 token (HTTP method / header field name) directly into `dest`.
+/// Rejects empty strings, whitespace, `:`, CTLs, and any non-tchar byte.
+let writeToken (text: string) (dest: SlabBuffer) : bool =
+    if isNull text || text.Length = 0 then false
+    else
+        let n = text.Length
+        let dst = dest.GetWritableArray(n)
+        let off = dest.WriteOffset
+        let mutable ok = true
+        let mutable i = 0
+        while ok && i < n do
+            let c = text.[i]
+            if not (isTokenChar c) then
+                ok <- false
+            else
+                dst.[off + i] <- byte (int c)
+                i <- i + 1
+        if ok then dest.Advance(n)
+        ok
+
+/// Write an HTTP request target directly into `dest`, rejecting whitespace, CTLs, DEL, and non-ASCII.
+let writeRequestTarget (text: string) (dest: SlabBuffer) : bool =
+    if isNull text || text.Length = 0 then false
+    else
+        let n = text.Length
+        let dst = dest.GetWritableArray(n)
+        let off = dest.WriteOffset
+        let mutable ok = true
+        let mutable i = 0
+        while ok && i < n do
+            let code = int text.[i]
+            if code <= 0x20 || code >= 0x7F then
+                ok <- false
+            else
+                dst.[off + i] <- byte code
+                i <- i + 1
+        if ok then dest.Advance(n)
+        ok
 
 /// Write ASCII text directly into `dest`, validating no CTL (< 0x20 except optional tab)
 /// or DEL (0x7F) or non-ASCII bytes appear. Returns false if any character is rejected.

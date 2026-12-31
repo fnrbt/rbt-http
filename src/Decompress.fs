@@ -248,46 +248,71 @@ type internal StreamingDecompressReader(inner: IBodyReader, mode: DecompressMode
 module internal Decompress =
     /// Default global decompressed output budget enforced per Content-Encoding layer (256 MiB).
     let DefaultMaxOutputBytes = 256L * 1024L * 1024L
+    /// Maximum number of non-identity chained Content-Encoding layers accepted.
+    [<Literal>]
+    let MaxEncodingChainDepth = 3
+    [<Literal>]
+    let private MaxEncodingTokens = 8
+
+    let private wrapFromValues (maxOutputBytes: int64) (iterValues: (ByteView -> unit) -> unit) (inner: IBodyReader) : Result<IBodyReader, string> =
+        let codecs = ResizeArray<DecompressMode>()
+        let mutable tokenCount = 0
+        let mutable err : string option = None
+        iterValues (fun raw ->
+            let mutable rem = raw
+            let mutable keep = true
+            while keep && err.IsNone do
+                let comma = rem.IndexOf(byte ',')
+                let part = (if comma >= 0 then rem.Slice(0, comma) else rem).TrimOws()
+                if not part.IsEmpty then
+                    tokenCount <- tokenCount + 1
+                    if tokenCount > MaxEncodingTokens then
+                        err <- Some "Too many Content-Encoding tokens"
+                    elif part.EqualsAsciiIgnoreCase("identity"B) then
+                        ()
+                    else
+                        let codecOpt =
+                            if part.EqualsAsciiIgnoreCase("br"B) then ValueSome Brotli
+                            elif part.EqualsAsciiIgnoreCase("gzip"B) || part.EqualsAsciiIgnoreCase("x-gzip"B) then ValueSome Gzip
+                            elif part.EqualsAsciiIgnoreCase("deflate"B) then ValueSome DeflateAuto
+                            else ValueNone
+                        match codecOpt with
+                        | ValueNone ->
+                            err <- Some $"Unsupported Content-Encoding: {part.ToAsciiString()}"
+                        | ValueSome codec ->
+                            let mutable dup = false
+                            for k = 0 to codecs.Count - 1 do
+                                if codecs.[k] = codec then dup <- true
+                            if dup then
+                                err <- Some $"Duplicate Content-Encoding: {part.ToAsciiString()}"
+                            elif codecs.Count >= MaxEncodingChainDepth then
+                                err <- Some $"Content-Encoding chain depth exceeds maximum ({MaxEncodingChainDepth})"
+                            else
+                                codecs.Add(codec)
+                if comma >= 0 then
+                    rem <- rem.Slice(comma + 1)
+                else
+                    keep <- false)
+        match err with
+        | Some msg ->
+            inner.Dispose()
+            Error msg
+        | None ->
+            // Content-Encoding lists encodings in the order applied; decode in reverse.
+            let mutable current = inner
+            for i = codecs.Count - 1 downto 0 do
+                current <- new StreamingDecompressReader(current, codecs.[i], maxOutputBytes) :> IBodyReader
+            Ok current
 
     /// Wrap `inner` according to Content-Encoding header (supports chained encodings) with an explicit output budget.
     let wrapWithLimit (maxOutputBytes: int64) (encodingHeader: ByteView voption) (inner: IBodyReader) : Result<IBodyReader, string> =
         match encodingHeader with
         | ValueNone -> Ok inner
-        | ValueSome raw ->
-            let tokens = ResizeArray<ByteView>()
-            let mutable rem = raw
-            let mutable keep = true
-            while keep do
-                let comma = rem.IndexOf(byte ',')
-                let part = (if comma >= 0 then rem.Slice(0, comma) else rem).TrimOws()
-                if not part.IsEmpty then
-                    tokens.Add(part)
-                if comma >= 0 then
-                    rem <- rem.Slice(comma + 1)
-                else
-                    keep <- false
-            // Content-Encoding lists encodings in the order applied; decode in reverse.
-            let mutable current = inner
-            let mutable err : string option = None
-            let mutable i = tokens.Count - 1
-            while err.IsNone && i >= 0 do
-                let tok = tokens.[i]
-                if tok.EqualsAsciiIgnoreCase("identity"B) then
-                    ()
-                elif tok.EqualsAsciiIgnoreCase("br"B) then
-                    current <- new StreamingDecompressReader(current, Brotli, maxOutputBytes) :> IBodyReader
-                elif tok.EqualsAsciiIgnoreCase("gzip"B) || tok.EqualsAsciiIgnoreCase("x-gzip"B) then
-                    current <- new StreamingDecompressReader(current, Gzip, maxOutputBytes) :> IBodyReader
-                elif tok.EqualsAsciiIgnoreCase("deflate"B) then
-                    current <- new StreamingDecompressReader(current, DeflateAuto, maxOutputBytes) :> IBodyReader
-                else
-                    err <- Some $"Unsupported Content-Encoding: {tok.ToAsciiString()}"
-                i <- i - 1
-            match err with
-            | None -> Ok current
-            | Some msg ->
-                current.Dispose()
-                Error msg
+        | ValueSome raw -> wrapFromValues maxOutputBytes (fun f -> f raw) inner
+
+    /// Wrap `inner` according to all Content-Encoding header lines in `headers`.
+    let wrapHeaders (headers: HeaderBlock) (inner: IBodyReader) : Result<IBodyReader, string> =
+        wrapFromValues DefaultMaxOutputBytes (fun f -> headers.IterValues(HeaderNames.ContentEncoding(), f)) inner
 
     /// Wrap `inner` according to Content-Encoding header (supports chained encodings).
     let wrap (encodingHeader: ByteView voption) (inner: IBodyReader) : Result<IBodyReader, string> =

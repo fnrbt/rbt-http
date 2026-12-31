@@ -1209,6 +1209,67 @@ let main _ =
     testHttpLoopbackAndChunked ()
     testProxiesAndDowngrade ()
     testTlsPipelineAndWs ()
+
+    // R5 security hardening regressions
+    let dummyReader () =
+        { new IBodyReader with
+            member _.DeclaredLength = ValueNone
+            member _.ReadAsync(_) = ValueTask<ReadOnlyMemory<byte>>(ReadOnlyMemory<byte>.Empty)
+            member _.Dispose() = () }
+    // Duplicate and >3 chained Content-Encoding rejected
+    check "Decompress rejects duplicate gzip, gzip"
+        (Result.isError (Decompress.wrap (ValueSome (ByteView(ReadOnlyMemory<byte>(ascii "gzip, gzip")))) (dummyReader ())))
+    check "Decompress rejects duplicate gzip, x-gzip"
+        (Result.isError (Decompress.wrap (ValueSome (ByteView(ReadOnlyMemory<byte>(ascii "gzip, x-gzip")))) (dummyReader ())))
+    check "Decompress rejects >3 encodings"
+        (Result.isError (Decompress.wrap (ValueSome (ByteView(ReadOnlyMemory<byte>(ascii "gzip, deflate, br, gzip")))) (dummyReader ())))
+    // Strict RFC 9110 tchar validation on method, header name, and request target
+    use hb = new SlabBuffer(256)
+    check "HeaderWriter rejects space in method" (Result.isError (HeaderWriter.writeRequestLine "GET /evil" "/" hb))
+    check "HeaderWriter rejects colon in header name" (Result.isError (HeaderWriter.writeHeader "X-Bad:Name" "v" hb))
+    check "HeaderWriter rejects space in header name" (Result.isError (HeaderWriter.writeHeader "X-Bad Name" "v" hb))
+    check "HeaderWriter rejects space in target" (Result.isError (HeaderWriter.writeRequestLine "GET" "/a HTTP/1.1" hb))
+    // SyncClient blocks HTTPS -> HTTP downgrade by default
+    match SyncClient.parseUrl "https://example.com/start" with
+    | Ok httpsUrl ->
+        check "SyncClient resolveRedirectUrl rejects https->http downgrade"
+            (Result.isError (SyncClient.resolveRedirectUrl httpsUrl "http://example.com/plain"))
+    | Error _ -> check "parseUrl https" false
+    // Tightened Transfer-Encoding & chunked trailer/size checks
+    let checkRejectHead label (raw: string) =
+        use sb = new SlabBuffer(256)
+        sb.WriteBytes(ReadOnlySpan<byte>(ascii raw))
+        match HttpParser.tryParseResponseHead sb 65536 64 with
+        | Complete(status, _, minor, hdrs, _) ->
+            use h = hdrs
+            check label (Result.isError (Http1Core.validateAndClassify Get status minor h))
+        | _ -> check label true
+    checkRejectHead "reject HTTP/1.0 Transfer-Encoding" "HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+    checkRejectHead "reject multi-coding TE" "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n"
+    checkRejectHead "reject duplicate TE" "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, chunked\r\n\r\n"
+    checkRejectHead "reject two TE headers" "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n"
+    let struct (badCs, _) = Http1Core.tryParseChunkSizeLine (ReadOnlySpan<byte>(ascii "5 garbage\r\n"))
+    check "chunk-size rejects non-semicolon whitespace garbage" (badCs < 0)
+    let struct (okCs, okSz) = Http1Core.tryParseChunkSizeLine (ReadOnlySpan<byte>(ascii "5 ;ext=1\r\n"))
+    check "chunk-size accepts BWS before semicolon ext" (okCs > 0 && okSz = 5L)
+    let dec = ChunkedDecoder()
+    let manyTrailers = "0\r\n" + String.Concat(List.replicate 70 "X-T: 1\r\n") + "\r\n"
+    match dec.Step(ReadOnlySpan<byte>(ascii manyTrailers)) with
+    | ChunkError _ -> check "ChunkedDecoder rejects >64 trailer lines" true
+    | _ -> check "ChunkedDecoder rejects >64 trailer lines" false
+    // SlabBuffer guards against disposed and overflow
+    let disposedSlab = new SlabBuffer(256)
+    (disposedSlab :> IDisposable).Dispose()
+    let threwDisposed =
+        try disposedSlab.EnsureFree(16); false
+        with :? ObjectDisposedException -> true | _ -> false
+    check "SlabBuffer rejects EnsureFree after Dispose" threwDisposed
+    use bigSlab = new SlabBuffer(256)
+    let threwOverflow =
+        try bigSlab.EnsureFree(0x40000001); false
+        with :? InvalidOperationException -> true | _ -> false
+    check "SlabBuffer rejects int32 overflow EnsureFree" threwOverflow
+
     if failures = 0 then
         printfn "\nRESULT: OK (0 failures)"
         0

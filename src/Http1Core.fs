@@ -90,8 +90,29 @@ type ChunkStep =
 module Http1Core =
     /// RFC 9112 §6.3 strict message-length validation (prevents request/response smuggling).
     let validateAndClassify (methodName: HttpMethod) (status: int) (versionMinor: int) (headers: HeaderBlock) : Result<BodyFraming * bool, string> =
-        let hasTe = headers.TryGetFirst(HeaderNames.TransferEncoding()).IsSome
-        let isChunked = headers.HasTokenIgnoreCase(HeaderNames.TransferEncoding(), "chunked"B)
+        let mutable teHeaderCount = 0
+        let mutable teTokenCount = 0
+        let mutable teInvalid = false
+        headers.IterValues(HeaderNames.TransferEncoding(), fun v ->
+            teHeaderCount <- teHeaderCount + 1
+            let mutable rem = v
+            let mutable keep = true
+            while keep do
+                let comma = rem.IndexOf(byte ',')
+                let part = (if comma >= 0 then rem.Slice(0, comma) else rem).TrimOws()
+                if part.IsEmpty then
+                    teInvalid <- true
+                else
+                    teTokenCount <- teTokenCount + 1
+                    if not (part.EqualsAsciiIgnoreCase("chunked"B)) then
+                        teInvalid <- true
+                if comma >= 0 then
+                    rem <- rem.Slice(comma + 1)
+                else
+                    keep <- false)
+        let hasTe = teHeaderCount > 0
+        let isChunked = hasTe && not teInvalid && teTokenCount = 1
+
         let mutable clCount = 0
         let mutable clValue = -1L
         let mutable clError : string option = None
@@ -105,8 +126,9 @@ module Http1Core =
                 clCount <- clCount + 1)
 
         if clError.IsSome then Error clError.Value
+        elif hasTe && versionMinor < 1 then Error "Transfer-Encoding is not allowed in HTTP/1.0"
         elif hasTe && clCount > 0 then Error "Response contains both Transfer-Encoding and Content-Length"
-        elif hasTe && not isChunked then Error "Unsupported Transfer-Encoding in response"
+        elif hasTe && not isChunked then Error "Unsupported or duplicate Transfer-Encoding in response"
         else
             let keepAlive =
                 if headers.HasTokenIgnoreCase(HeaderNames.Connection(), "close"B) then false
@@ -149,8 +171,16 @@ module Http1Core =
             let mutable ok = true
             while ok && j < nl do
                 let b = sp.[j]
-                if b = byte ';' || b = 0x20uy || b = 0x09uy then
+                if b = byte ';' then
                     j <- nl // chunk extension begins
+                elif b = 0x20uy || b = 0x09uy then
+                    // RFC 9112 §7.1.1: BWS after chunk-size is only valid before ';'
+                    while j < nl && (sp.[j] = 0x20uy || sp.[j] = 0x09uy) do
+                        j <- j + 1
+                    if j < nl && sp.[j] = byte ';' then
+                        j <- nl
+                    else
+                        ok <- false
                 else
                     let d =
                         if b >= byte '0' && b <= byte '9' then int64 (b - byte '0')
@@ -421,7 +451,11 @@ type private ChunkDecoderState =
 
 /// Pure sans-I/O incremental RFC 9112 §7.1 chunked transfer-encoding state machine.
 type ChunkedDecoder() =
+    let maxTrailerBytes = 65536
+    let maxTrailerLines = 64
     let mutable state = ReadChunkSize
+    let mutable trailerBytes = 0
+    let mutable trailerLines = 0
 
     member _.IsDone =
         match state with
@@ -430,6 +464,8 @@ type ChunkedDecoder() =
 
     member _.Reset() =
         state <- ReadChunkSize
+        trailerBytes <- 0
+        trailerLines <- 0
 
     /// Advance the chunked state machine over `sp`.
     /// On `ChunkData(offset, length, consumed)`, the caller reads `sp.Slice(offset, length)`
@@ -473,7 +509,7 @@ type ChunkedDecoder() =
                 if nl = -2 then
                     result <- ValueSome (ChunkError "Malformed HTTP chunk trailer")
                 elif nl < 0 then
-                    if rem.Length > 65536 then
+                    if trailerBytes + rem.Length > maxTrailerBytes then
                         result <- ValueSome (ChunkError "HTTP chunk trailers too large")
                     else
                         result <- ValueSome (NeedMoreBytes pos)
@@ -481,5 +517,10 @@ type ChunkedDecoder() =
                     pos <- pos + 2
                     state <- ChunkDone
                 else
-                    pos <- pos + nl + 2
+                    trailerLines <- trailerLines + 1
+                    trailerBytes <- trailerBytes + nl + 2
+                    if trailerLines > maxTrailerLines || trailerBytes > maxTrailerBytes then
+                        result <- ValueSome (ChunkError "HTTP chunk trailers too large")
+                    else
+                        pos <- pos + nl + 2
         result.Value

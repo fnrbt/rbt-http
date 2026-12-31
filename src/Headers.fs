@@ -305,18 +305,18 @@ module HttpParser =
 module HeaderWriter =
 #if RBT
     let writeRequestLine (methodName: string) (target: string) (dest: SlabBuffer) : Result<unit, string> =
-        if isNull methodName || methodName.Length = 0 || not (TextEncoding.writeAscii methodName false dest) then
+        if isNull methodName || methodName.Length = 0 || not (TextEncoding.writeToken methodName dest) then
             Error "Invalid HTTP method"
         else
             TextEncoding.writeLiteral " "B dest
-            if isNull target || target.Length = 0 || not (TextEncoding.writeAscii target false dest) then
+            if isNull target || target.Length = 0 || not (TextEncoding.writeRequestTarget target dest) then
                 Error "Invalid HTTP request target"
             else
                 TextEncoding.writeLiteral " HTTP/1.1\r\n"B dest
                 Ok ()
 
     let writeHeader (name: string) (value: string) (dest: SlabBuffer) : Result<unit, string> =
-        if isNull name || name.Length = 0 || not (TextEncoding.writeAscii name false dest) then
+        if isNull name || name.Length = 0 || not (TextEncoding.writeToken name dest) then
             Error ("Invalid header name: " + name)
         else
             TextEncoding.writeLiteral ": "B dest
@@ -345,18 +345,18 @@ module HeaderWriter =
         TextEncoding.writeLiteral "\r\n"B dest
 #else
     let writeRequestLine (methodName: string) (target: string) (dest: IBufferWriter<byte>) : Result<unit, string> =
-        if String.IsNullOrEmpty methodName || not (TextEncoding.writeAscii methodName false dest) then
+        if String.IsNullOrEmpty methodName || not (TextEncoding.writeToken methodName dest) then
             Error "Invalid HTTP method"
         else
             TextEncoding.writeLiteral " "B dest
-            if String.IsNullOrEmpty target || not (TextEncoding.writeAscii target false dest) then
+            if String.IsNullOrEmpty target || not (TextEncoding.writeRequestTarget target dest) then
                 Error "Invalid HTTP request target"
             else
                 TextEncoding.writeLiteral " HTTP/1.1\r\n"B dest
                 Ok ()
 
     let writeHeader (name: string) (value: string) (dest: IBufferWriter<byte>) : Result<unit, string> =
-        if String.IsNullOrEmpty name || not (TextEncoding.writeAscii name false dest) then
+        if String.IsNullOrEmpty name || not (TextEncoding.writeToken name dest) then
             Error ("Invalid header name: " + name)
         else
             TextEncoding.writeLiteral ": "B dest
